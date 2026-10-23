@@ -9,3 +9,12 @@ description = "Mirrored (magic) ring buffer for zero-copy byte I/O"
 [dependencies]
 bytes = { version = "1.12", default-features = false }
 libc = { version = "0.2", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
