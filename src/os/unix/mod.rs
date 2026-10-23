@@ -278,6 +278,7 @@ impl Mapping {
     }
 
     /// Returns the capacity of one view, in bytes.
+    #[allow(dead_code)] // Used by the backend tests; `RingBuf` keeps its own `cap` field.
     pub(crate) fn len(&self) -> usize {
         self.cap
     }

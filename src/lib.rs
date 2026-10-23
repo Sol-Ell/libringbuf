@@ -9,5 +9,7 @@ extern crate std;
 
 mod error;
 mod os;
+mod ring_buf;
 
 pub use error::TryReserveError;
+pub use ring_buf::RingBuf;
