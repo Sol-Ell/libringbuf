@@ -1,8 +1,7 @@
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
-
-//! Mirrored (magic) ring buffer for zero-copy byte I/O.
+#![doc = include_str!("../README.md")]
 
 #[cfg(test)]
 extern crate std;
