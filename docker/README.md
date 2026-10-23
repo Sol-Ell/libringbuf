@@ -36,25 +36,30 @@ RUST_VERSION=1.99 docker compose run --rm debian
 `RUST_VERSION` is an image/toolchain selector only. It is not an MSRV gate:
 these images run tests, benches compile under clippy, and dev-dependencies may
 require a newer Rust than the crate's `rust-version`. MSRV verification belongs
-to native CI's `cargo build --lib` job.
+to native CI's `cargo test --lib` job.
 
 ## What each service does
 
 | Service | Base image | Target | Checks |
 | --- | --- | --- | --- |
-| `debian` | `rust:${RUST_VERSION}-bookworm` | `x86_64-unknown-linux-gnu` (glibc) | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, debug and release `cargo test --lib --bins --tests --examples`, `cargo test --doc` |
+| `debian` | `rust:${RUST_VERSION}-bookworm` | `x86_64-unknown-linux-gnu` (glibc) | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, debug and release `cargo test --locked --lib --bins --tests --examples`, `cargo test --locked --doc` |
 | `alpine` | `rust:${RUST_VERSION}-alpine` | `x86_64-unknown-linux-musl` (musl) | Same command set, under POSIX `sh` |
-| `valgrind` | `rust:${RUST_VERSION}-bookworm` | glibc | Builds the unit-test binary with `cargo test --no-run --lib`, then runs it under valgrind |
-| Windows (not in compose) | `mcr.microsoft.com/windows/servercore:ltsc2022` | `x86_64-pc-windows-msvc` | `cargo test --lib --bins --tests --examples`, `cargo test --doc`; **Windows host only** |
+| `valgrind` | `rust:${RUST_VERSION}-bookworm` | glibc | Builds all test binaries with `cargo test --no-run --locked`, then runs the `libringbuf-*`, `model-*`, and `leak-*` executables under valgrind |
+| Windows (not in compose) | `mcr.microsoft.com/windows/servercore:ltsc2022` | `x86_64-pc-windows-msvc` | `cargo test --locked --lib --bins --tests --examples`, `cargo test --locked --doc`; **Windows host only** |
+
+All cargo commands in these files pass `--locked`; the image copies the pinned
+`Cargo.lock` and dependency resolution must not change inside the container.
 
 ### Why test targets are listed explicitly
 
 The crate declares a criterion benchmark with `harness = false`. A bare
 `cargo test`/`cargo test --all-targets` can try to execute benchmark targets as
-tests, which is not what this matrix checks. Every test command therefore names
-`--lib --bins --tests --examples` (and `--doc` separately). `clippy
---all-targets` still **compiles** the bench target, which is why `.dockerignore`
-keeps `benches/`; compiling is fine, executing is not.
+tests, which is not what this matrix checks. Every command that runs tests
+therefore names `--lib --bins --tests --examples` (and `--doc` separately).
+`clippy --all-targets` still **compiles** the bench target, which is why
+`.dockerignore` keeps `benches/`; compiling is fine, executing is not. The
+valgrind image only builds test binaries with `cargo test --no-run`; it does not
+run them through the Cargo test harness.
 
 ### Valgrind flags
 
@@ -67,9 +72,11 @@ keeps `benches/`; compiling is fine, executing is not.
 
 Rust's runtime and the test harness leave some allocations reachable at exit.
 Those are reported but do **not** fail the run; only `definite` leaks set the
-exit code. The unit-test binary runs with `--test-threads=1` so valgrind sees a
-linear execution. The binary is located under `target/debug/deps/libringbuf-*`
-and must be executable; the Dockerfile fails loudly if no such binary exists.
+exit code. Each test binary runs with `--test-threads=1` so valgrind sees a
+linear execution. `cargo test --no-run` builds the unit, `model`, and `leak`
+binaries under `target/debug/deps/`; the Dockerfile runs every executable whose
+name starts with `libringbuf-`, `model-`, or `leak-`, and fails if none was
+found.
 
 ## Platform coverage
 

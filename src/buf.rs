@@ -14,6 +14,11 @@ impl bytes::Buf for RingBuf {
     }
 
     fn advance(&mut self, cnt: usize) {
+        assert!(
+            cnt <= self.len(),
+            "cannot advance past remaining: {cnt} > {}",
+            self.len()
+        );
         self.consume(cnt);
     }
 }
@@ -66,8 +71,19 @@ mod tests {
     fn buf_advance_past_remaining_panics() {
         let mut b = RingBuf::new();
         b.extend_from_slice(b"x");
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.advance(2)));
-        assert!(got.is_err());
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.advance(2)))
+            .expect_err("advancing past the remaining bytes must panic");
+        let message = if let Some(message) = payload.downcast_ref::<&str>() {
+            *message
+        } else if let Some(message) = payload.downcast_ref::<std::string::String>() {
+            message.as_str()
+        } else {
+            "<non-string panic payload>"
+        };
+        assert!(
+            message.contains("cannot advance past remaining: 2 > 1"),
+            "unexpected panic message: {message}"
+        );
     }
 
     #[test]

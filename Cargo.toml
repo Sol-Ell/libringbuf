@@ -12,10 +12,12 @@ include = ["src/**/*", "Cargo.toml", "README.md", "LICENSE-*", "benches/**/*", "
 
 [dependencies]
 bytes = { version = "1.12", default-features = false }
-libc = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 criterion = "0.7"
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

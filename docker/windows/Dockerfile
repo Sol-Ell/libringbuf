@@ -38,4 +38,4 @@ WORKDIR C:\src
 COPY . .
 
 # Explicit target selection, as elsewhere: criterion benches are not tests.
-CMD ["cmd", "/S", "/C", "cargo test --lib --bins --tests --examples && cargo test --doc"]
+CMD ["cmd", "/S", "/C", "cargo test --locked --lib --bins --tests --examples && cargo test --locked --doc"]

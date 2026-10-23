@@ -59,7 +59,11 @@ pub(super) fn create(_cap: usize) -> Result<libc::c_int, AllocError> {
             return Ok(fd);
         }
         // Unlinking failed: close the just-created object and report the
-        // error instead of leaking a name into the namespace.
+        // error. Closing the descriptor does not remove the name: the object
+        // stays in the shared-memory namespace until it is explicitly unlinked
+        // (by this or another process) or the system reboots. A failed unlink
+        // can therefore leave a name behind; this path does not claim to have
+        // cleaned it up.
         let code = super::errno();
         // SAFETY: `fd` is open and owned by this function.
         unsafe {

@@ -4,7 +4,8 @@
 #   docker compose build valgrind
 #   docker compose run --rm valgrind
 #
-# The unit-test binary is built once with `cargo test --no-run --lib`, then run
+# All test binaries (the library unit tests plus the `model` and `leak`
+# integration tests) are built once with `cargo test --no-run`, then each is run
 # under valgrind. Only definite leaks fail the run: Rust's runtime and the test
 # harness leave "still reachable" allocations that are not leaks, so
 # --errors-for-leak-kinds=definite is required for a meaningful signal.
@@ -19,12 +20,20 @@ WORKDIR /src
 COPY . .
 
 CMD set -eu; \
-    cargo test --no-run --lib; \
-    test_bin="$(find target/debug/deps -maxdepth 1 -type f -name 'libringbuf-*' -perm -u+x -exec ls -1t {} + | head -n 1)"; \
-    test -n "$test_bin"; \
-    valgrind \
-        --leak-check=full \
-        --show-leak-kinds=definite \
-        --errors-for-leak-kinds=definite \
-        --error-exitcode=1 \
-        "$test_bin" --test-threads=1
+    cargo test --no-run --locked; \
+    found=0; \
+    status=0; \
+    for test_bin in $(find target/debug/deps -maxdepth 1 -type f \
+        \( -name 'libringbuf-*' -o -name 'model-*' -o -name 'leak-*' \) \
+        -perm -u+x); do \
+        found=1; \
+        echo "valgrind: $test_bin"; \
+        valgrind \
+            --leak-check=full \
+            --show-leak-kinds=definite \
+            --errors-for-leak-kinds=definite \
+            --error-exitcode=1 \
+            "$test_bin" --test-threads=1 || status=1; \
+    done; \
+    test "$found" -eq 1; \
+    exit "$status"

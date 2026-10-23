@@ -246,7 +246,7 @@ fn randomized_against_vecdeque() {
     check_state(0, "initial state", &buf, &model, &history, g);
 
     for step in 1..=OPERATIONS {
-        let kind = rng.below(10);
+        let kind = rng.below(11);
         let op: String;
         let mut capacity_floor = None;
 
@@ -423,7 +423,42 @@ fn randomized_against_vecdeque() {
                     |buf, _model| buf.shrink_to(min_capacity),
                 );
             }
-            _ => unreachable!("rng.below(10) returned {kind}"),
+            10 => {
+                op = "try_reserve(usize::MAX)".to_owned();
+                let capacity_before = buf.capacity();
+                let contents_before: Vec<u8> = buf.as_slice().to_vec();
+                let result = guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, _model| buf.try_reserve(usize::MAX),
+                );
+                if result.is_ok() {
+                    panic!(
+                        "{}\ntry_reserve(usize::MAX) unexpectedly succeeded",
+                        failure_context(step, &op, &buf, &model, &history),
+                    );
+                }
+                if buf.capacity() != capacity_before {
+                    panic!(
+                        "{}\ntry_reserve(usize::MAX) changed capacity from {} to {}",
+                        failure_context(step, &op, &buf, &model, &history),
+                        capacity_before,
+                        buf.capacity(),
+                    );
+                }
+                assert_contents_eq(
+                    buf.as_slice(),
+                    &contents_before,
+                    &format!(
+                        "{}: try_reserve(usize::MAX) changed contents",
+                        failure_context(step, &op, &buf, &model, &history),
+                    ),
+                );
+            }
+            _ => unreachable!("rng.below(11) returned {kind}"),
         }
 
         check_state(step, &op, &buf, &model, &history, g);

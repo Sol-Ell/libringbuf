@@ -50,8 +50,9 @@ static PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// Returns the allocation granularity for mirrored mappings.
 ///
 /// This is the OS page size, queried once with `sysconf(_SC_PAGESIZE)` and
-/// cached. A non-positive or non-power-of-two result is rejected with
-/// `EINVAL`, because the second view must begin at a page-aligned address.
+/// cached. A non-positive or non-power-of-two result is rejected as
+/// [`AllocError::Unsupported`], because the second view must begin at a
+/// page-aligned address.
 pub(crate) fn granularity() -> Result<usize, AllocError> {
     let cached = PAGE_SIZE.load(Ordering::Relaxed);
     if cached != 0 {
@@ -73,7 +74,7 @@ pub(crate) fn granularity() -> Result<usize, AllocError> {
                 Err(existing) => Ok(existing),
             }
         }
-        None => Err(AllocError::os(libc::EINVAL)),
+        None => Err(AllocError::unsupported()),
     }
 }
 

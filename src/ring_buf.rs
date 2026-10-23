@@ -81,6 +81,12 @@ impl RingBuf {
     ///
     /// This is the fallible form of [`with_capacity`](Self::with_capacity).
     /// A `capacity` of zero performs no allocation and cannot fail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryReserveError`] if `capacity` overflows the maximum
+    /// supported capacity or if the operating system cannot provide the
+    /// mirrored mapping (including unsupported platforms).
     pub fn try_with_capacity(capacity: usize) -> Result<Self, TryReserveError> {
         if capacity == 0 {
             return Ok(Self::new());
@@ -143,6 +149,7 @@ impl RingBuf {
     /// Returns all readable bytes as one contiguous slice.
     ///
     /// The slice is empty when [`is_empty`](Self::is_empty) is true.
+    #[inline]
     pub fn as_slice(&self) -> &[u8] {
         self.assert_process();
         let start = self.start;
@@ -164,6 +171,7 @@ impl RingBuf {
     /// Returns all readable bytes as one contiguous mutable slice.
     ///
     /// The slice is empty when [`is_empty`](Self::is_empty) is true.
+    #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.assert_process();
         let start = self.start;
@@ -193,6 +201,7 @@ impl RingBuf {
 
     /// Returns a reference to the front byte, or `None` if the buffer is
     /// empty.
+    #[inline]
     pub fn front(&self) -> Option<&u8> {
         self.assert_process();
         let index = self.get_index(0)?;
@@ -203,6 +212,7 @@ impl RingBuf {
     }
 
     /// Returns a reference to the back byte, or `None` if the buffer is empty.
+    #[inline]
     pub fn back(&self) -> Option<&u8> {
         self.assert_process();
         let index = self.get_index(self.len.checked_sub(1)?)?;
@@ -213,6 +223,7 @@ impl RingBuf {
 
     /// Returns a mutable reference to the front byte, or `None` if the buffer
     /// is empty.
+    #[inline]
     pub fn front_mut(&mut self) -> Option<&mut u8> {
         self.assert_process();
         let index = self.get_index(0)?;
@@ -223,6 +234,7 @@ impl RingBuf {
 
     /// Returns a mutable reference to the back byte, or `None` if the buffer is
     /// empty.
+    #[inline]
     pub fn back_mut(&mut self) -> Option<&mut u8> {
         self.assert_process();
         let index = self.get_index(self.len.checked_sub(1)?)?;
@@ -233,6 +245,7 @@ impl RingBuf {
 
     /// Returns a reference to the byte at `index`, or `None` if `index` is
     /// greater than or equal to [`len`](Self::len).
+    #[inline]
     pub fn get(&self, index: usize) -> Option<&u8> {
         self.assert_process();
         let index = self.get_index(index)?;
@@ -243,6 +256,7 @@ impl RingBuf {
 
     /// Returns a mutable reference to the byte at `index`, or `None` if `index`
     /// is greater than or equal to [`len`](Self::len).
+    #[inline]
     pub fn get_mut(&mut self, index: usize) -> Option<&mut u8> {
         self.assert_process();
         let index = self.get_index(index)?;
@@ -256,6 +270,7 @@ impl RingBuf {
     /// The slice is empty when the buffer [`is_full`](Self::is_full). Bytes
     /// written into it remain unreadable until they are made visible with
     /// [`commit`](Self::commit).
+    #[inline]
     pub fn writable(&mut self) -> &mut [u8] {
         self.assert_process();
         let index = self.write_index();
@@ -282,6 +297,7 @@ impl RingBuf {
     ///
     /// Panics if `n` is greater than the spare capacity at the time of the
     /// call.
+    #[inline]
     pub fn commit(&mut self, n: usize) {
         self.assert_process();
         let spare = self.cap - self.len;
@@ -290,6 +306,8 @@ impl RingBuf {
             "cannot commit {n} bytes when only {spare} spare bytes remain"
         );
         self.len += n;
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Discards the first `n` readable bytes without moving any data.
@@ -297,6 +315,7 @@ impl RingBuf {
     /// # Panics
     ///
     /// Panics if `n` is greater than [`len`](Self::len).
+    #[inline]
     pub fn consume(&mut self, n: usize) {
         self.assert_process();
         assert!(
@@ -312,6 +331,8 @@ impl RingBuf {
         if self.len == 0 {
             self.start = 0;
         }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Appends `value` to the back of the buffer, growing if it is full.
@@ -326,6 +347,8 @@ impl RingBuf {
             self.reserve(1);
         }
         self.write_back(value);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Prepends `value` to the front of the buffer, growing if it is full.
@@ -340,6 +363,8 @@ impl RingBuf {
             self.reserve(1);
         }
         self.write_front(value);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Appends `value` to the back of the buffer and returns a mutable
@@ -354,6 +379,8 @@ impl RingBuf {
         if self.is_full() {
             self.reserve(1);
         }
+        // `write_back` runs the debug invariant check before returning the
+        // borrow, so the check cannot be repeated here.
         self.write_back(value)
     }
 
@@ -369,6 +396,8 @@ impl RingBuf {
         if self.is_full() {
             self.reserve(1);
         }
+        // `write_front` runs the debug invariant check before returning the
+        // borrow, so the check cannot be repeated here.
         self.write_front(value)
     }
 
@@ -376,6 +405,8 @@ impl RingBuf {
     pub fn pop_front(&mut self) -> Option<u8> {
         self.assert_process();
         if self.len == 0 {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
             return None;
         }
         let index = self.start;
@@ -390,6 +421,8 @@ impl RingBuf {
         if self.len == 0 {
             self.start = 0;
         }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
         Some(value)
     }
 
@@ -397,6 +430,8 @@ impl RingBuf {
     pub fn pop_back(&mut self) -> Option<u8> {
         self.assert_process();
         if self.len == 0 {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
             return None;
         }
         self.len -= 1;
@@ -409,6 +444,8 @@ impl RingBuf {
         if self.len == 0 {
             self.start = 0;
         }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
         Some(value)
     }
 
@@ -416,9 +453,17 @@ impl RingBuf {
     /// returns a mutable reference to the stored byte.
     ///
     /// Returns `Err(value)` if growing fails, leaving the buffer unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(value)` if the capacity needed for the push overflows the
+    /// maximum supported capacity or the operating system refuses the new
+    /// mapping. In that case the buffer contents and capacity are unchanged.
     pub fn try_push_back(&mut self, value: u8) -> Result<&mut u8, u8> {
         self.assert_process();
         if self.is_full() && self.try_reserve(1).is_err() {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
             return Err(value);
         }
         Ok(self.write_back(value))
@@ -428,9 +473,17 @@ impl RingBuf {
     /// returns a mutable reference to the stored byte.
     ///
     /// Returns `Err(value)` if growing fails, leaving the buffer unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(value)` if the capacity needed for the push overflows the
+    /// maximum supported capacity or the operating system refuses the new
+    /// mapping. In that case the buffer contents and capacity are unchanged.
     pub fn try_push_front(&mut self, value: u8) -> Result<&mut u8, u8> {
         self.assert_process();
         if self.is_full() && self.try_reserve(1).is_err() {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
             return Err(value);
         }
         Ok(self.write_front(value))
@@ -441,9 +494,16 @@ impl RingBuf {
     ///
     /// Returns `Err(value)` if the buffer is full. This never allocates and
     /// never changes [`capacity`](Self::capacity).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(value)` when [`is_full`](Self::is_full) is true; the
+    /// buffer is left unchanged.
     pub fn try_push_back_within_capacity(&mut self, value: u8) -> Result<&mut u8, u8> {
         self.assert_process();
         if self.is_full() {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
             return Err(value);
         }
         Ok(self.write_back(value))
@@ -454,9 +514,16 @@ impl RingBuf {
     ///
     /// Returns `Err(value)` if the buffer is full. This never allocates and
     /// never changes [`capacity`](Self::capacity).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(value)` when [`is_full`](Self::is_full) is true; the
+    /// buffer is left unchanged.
     pub fn try_push_front_within_capacity(&mut self, value: u8) -> Result<&mut u8, u8> {
         self.assert_process();
         if self.is_full() {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
             return Err(value);
         }
         Ok(self.write_front(value))
@@ -474,6 +541,8 @@ impl RingBuf {
         self.reserve(src.len());
         self.writable()[..src.len()].copy_from_slice(src);
         self.commit(src.len());
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Shortens the buffer to the first `len` readable bytes.
@@ -489,6 +558,8 @@ impl RingBuf {
                 self.start = 0;
             }
         }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Removes all readable bytes, keeping the mapping and capacity.
@@ -496,6 +567,8 @@ impl RingBuf {
         self.assert_process();
         self.len = 0;
         self.start = 0;
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Ensures capacity for at least `additional` more bytes.
@@ -512,6 +585,8 @@ impl RingBuf {
         if let Err(err) = self.try_reserve(additional) {
             panic!("{err}");
         }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Ensures capacity for at least `additional` more bytes, returning an
@@ -520,9 +595,18 @@ impl RingBuf {
     /// May reserve more than requested. Does nothing if the capacity is
     /// already sufficient. On failure the previous contents and capacity are
     /// unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryReserveError`] if the requested capacity overflows the
+    /// maximum supported capacity or if the operating system cannot provide
+    /// the new mapping.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
         self.assert_process();
-        self.try_reserve_impl(additional, false)
+        let result = self.try_reserve_impl(additional, false);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        result
     }
 
     /// Ensures capacity for at least `additional` more bytes, asking for the
@@ -540,6 +624,8 @@ impl RingBuf {
         if let Err(err) = self.try_reserve_exact(additional) {
             panic!("{err}");
         }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Ensures capacity for at least `additional` more bytes, asking for the
@@ -548,9 +634,18 @@ impl RingBuf {
     /// Granularity rounding may still make the resulting capacity larger than
     /// `len + additional`. On failure the previous contents and capacity are
     /// unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryReserveError`] if the requested capacity overflows the
+    /// maximum supported capacity or if the operating system cannot provide
+    /// the new mapping.
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
         self.assert_process();
-        self.try_reserve_impl(additional, true)
+        let result = self.try_reserve_impl(additional, true);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        result
     }
 
     /// Shrinks the capacity to at least `max(len, min_capacity)`, rounded up
@@ -562,6 +657,8 @@ impl RingBuf {
     pub fn shrink_to(&mut self, min_capacity: usize) {
         self.assert_process();
         let _ = self.try_shrink_to(min_capacity);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Shrinks the capacity as much as possible while keeping all readable
@@ -570,6 +667,8 @@ impl RingBuf {
     /// This is equivalent to `shrink_to(0)` and, like it, is best effort.
     pub fn shrink_to_fit(&mut self) {
         self.shrink_to(0);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Asserts, in debug builds, that the mapping belongs to the current
@@ -583,6 +682,39 @@ impl RingBuf {
         if let Some(mapping) = &self.mapping {
             mapping.assert_process();
         }
+    }
+
+    /// Asserts, in debug builds, that the core state invariants hold.
+    ///
+    /// This runs after every public mutating method. The `push_*_mut` methods
+    /// cannot call it while returning their borrow, so [`write_back`] and
+    /// [`write_front`] run it before handing the slot back.
+    /// It checks that a mapping exists exactly when the capacity is non-zero,
+    /// that the capacity is a granularity multiple, and that `start`/`len` are
+    /// in range.
+    #[cfg(debug_assertions)]
+    fn debug_assert_invariants(&self) {
+        debug_assert_eq!(
+            self.mapping.is_some(),
+            self.cap > 0,
+            "mapping presence must match a non-zero capacity"
+        );
+        if self.cap == 0 {
+            debug_assert_eq!(self.start, 0, "start must be zero when cap is zero");
+        } else {
+            debug_assert!(self.start < self.cap, "start must be below capacity");
+            let gran = granularity().expect("a live mapping must have a valid granularity");
+            debug_assert_eq!(
+                self.cap % gran,
+                0,
+                "capacity must be a multiple of the granularity"
+            );
+        }
+        debug_assert!(self.len <= self.cap, "len must not exceed capacity");
+        debug_assert!(
+            self.len != 0 || self.start == 0,
+            "an empty buffer must have start == 0"
+        );
     }
 
     /// Returns the index at which the next written byte is stored.
@@ -643,6 +775,8 @@ impl RingBuf {
         // non-zero capacity. `&mut self` makes this the only live reference.
         let slot = unsafe { &mut *self.base_ptr().add(index) };
         *slot = value;
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
         slot
     }
 
@@ -667,6 +801,8 @@ impl RingBuf {
         // inside the mapping. `&mut self` makes this the only live reference.
         let slot = unsafe { &mut *self.base_ptr().add(index) };
         *slot = value;
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
         slot
     }
 
@@ -693,6 +829,8 @@ impl RingBuf {
     /// The readable bytes are copied once, in logical order, and the new
     /// mapping starts at index zero. On failure the old mapping and its
     /// contents are left untouched.
+    #[cold]
+    #[inline(never)]
     fn grow_to(&mut self, requested: usize) -> Result<(), TryReserveError> {
         let gran = granularity()?;
         let new_cap = Self::round_up(requested, gran)?;
@@ -711,6 +849,8 @@ impl RingBuf {
     /// the granularity, as part of the best-effort [`shrink_to`] operation.
     ///
     /// On allocation failure the old mapping and its contents are kept.
+    #[cold]
+    #[inline(never)]
     fn try_shrink_to(&mut self, min_capacity: usize) -> Result<(), TryReserveError> {
         let target = if self.len > min_capacity {
             self.len
@@ -756,6 +896,8 @@ impl RingBuf {
     }
 
     /// Implements [`try_reserve`] and [`try_reserve_exact`].
+    #[cold]
+    #[inline(never)]
     fn try_reserve_impl(&mut self, additional: usize, exact: bool) -> Result<(), TryReserveError> {
         let needed = self
             .len
@@ -1075,13 +1217,41 @@ mod tests {
     }
 
     #[test]
+    fn shrink_to_preserves_wrapped_contents() {
+        let g = RingBuf::capacity_granularity();
+        let cap = 4 * g;
+        let pat = |i: usize| (i % 251) as u8;
+        let mut b = RingBuf::with_capacity(cap);
+        for (i, slot) in b.writable().iter_mut().enumerate() {
+            *slot = pat(i);
+        }
+        b.commit(cap);
+        b.consume(3 * g);
+        b.extend_from_slice(&[7, 8]);
+        assert!(b.start + b.len > b.capacity(), "readable span must wrap");
+        let before: std::vec::Vec<u8> = b.as_slice().to_vec();
+
+        b.shrink_to(0);
+
+        assert_eq!(b.capacity(), 2 * g);
+        assert_eq!(b.len(), g + 2);
+        assert_eq!(b.start, 0);
+        assert_eq!(b.as_slice(), &before[..]);
+    }
+
+    #[test]
     fn zero_capacity_is_valid() {
         let mut b = RingBuf::new();
+        // A zero-capacity buffer has no mapping, so the debug pid check has
+        // nothing to assert; every data method must still work.
+        assert!(b.as_slice().is_empty());
+        assert!(b.as_mut_slice().is_empty());
         assert!(b.writable().is_empty());
         b.commit(0);
         b.consume(0);
         b.reserve(0);
         assert_eq!(b.capacity(), 0);
+        assert!(b.is_full());
     }
 
     #[test]
@@ -1409,6 +1579,17 @@ mod tests {
         assert_eq!(b[1], 20);
         assert_eq!(&b[..2], &[10, 20]);
         assert_eq!(b.len(), 3); // inherent method wins over slice's
+    }
+
+    #[test]
+    fn deref_mut_mutates_readable_bytes() {
+        let mut b = RingBuf::new();
+        b.extend_from_slice(&[1, 2, 3]);
+        b[1] = 20;
+        let slice: &mut [u8] = &mut b;
+        slice[0] = 10;
+        slice[2] = 30;
+        assert_eq!(b.as_slice(), &[10, 20, 30]);
     }
 
     #[test]

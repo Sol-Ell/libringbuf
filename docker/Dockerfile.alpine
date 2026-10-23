@@ -14,4 +14,4 @@ RUN rustup component add rustfmt clippy
 WORKDIR /src
 COPY . .
 
-CMD ["sh", "-lc", "set -eu; cargo fmt --all -- --check; cargo clippy --all-targets -- -D warnings; cargo test --lib --bins --tests --examples; cargo test --release --lib --bins --tests --examples; cargo test --doc"]
+CMD ["sh", "-lc", "set -eu; cargo fmt --all -- --check; cargo clippy --locked --all-targets -- -D warnings; cargo test --locked --lib --bins --tests --examples; cargo test --locked --release --lib --bins --tests --examples; cargo test --locked --doc"]

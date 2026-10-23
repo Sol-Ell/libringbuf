@@ -1,15 +1,17 @@
 //! Linux mapping-leak check.
 //!
-//! Every `RingBuf` reserves a `2 * capacity` virtual mapping. Creating and
-//! dropping many buffers must release those mappings, so the number of lines in
-//! `/proc/self/maps` must stay flat instead of growing with the number of
+//! Every non-empty `RingBuf` reserves a `2 * capacity` virtual mapping. Creating
+//! and dropping many buffers must release those mappings, so the number of lines
+//! in `/proc/self/maps` must stay flat instead of growing with the number of
 //! buffers. The tolerance of four lines absorbs unrelated VMA churn (for
 //! example, lazy loader or allocator bookkeeping) without hiding a per-buffer
-//! leak, which would add hundreds of lines.
+//! leak, which would add hundreds of lines. The same cycle must not leak file
+//! descriptors: the live entries in `/proc/self/fd` are counted before and
+//! after as well.
 
 #[cfg(target_os = "linux")]
 #[test]
-fn repeated_create_drop_does_not_grow_maps() {
+fn repeated_create_drop_does_not_grow_maps_or_fds() {
     use libringbuf::RingBuf;
     let gran = RingBuf::capacity_granularity();
     let maps = || {
@@ -18,10 +20,20 @@ fn repeated_create_drop_does_not_grow_maps() {
             .lines()
             .count()
     };
-    let before = maps();
+    let fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before_maps = maps();
+    let before_fds = fds();
     for _ in 0..100 {
         drop(RingBuf::with_capacity(gran));
     }
-    let after = maps();
-    assert!(after <= before + 4, "mapping leak: {before} -> {after}");
+    let after_maps = maps();
+    let after_fds = fds();
+    assert!(
+        after_maps <= before_maps + 4,
+        "mapping leak: {before_maps} -> {after_maps}"
+    );
+    assert!(
+        after_fds <= before_fds,
+        "file-descriptor leak: {before_fds} -> {after_fds}"
+    );
 }

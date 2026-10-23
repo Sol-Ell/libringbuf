@@ -156,7 +156,7 @@ require `SEC_RESERVE` plus manual commit and is left as a future optimization.
 | Target | Backend | Status |
 | --- | --- | --- |
 | Linux x86_64 / aarch64 | `memfd_create` + `mmap` ×2 | Tier 1; x86_64 runtime-tested in this workspace |
-| macOS x86_64 / aarch64 | `shm_open` + `mmap` ×2 | Tier 1, pending runtime verification; x86_64 compile-checked here, aarch64 pending native CI |
+| macOS x86_64 / aarch64 | `shm_open` + `mmap` ×2 | Tier 1, pending runtime verification; both targets compile-checked, runtime pending native CI |
 | Windows 10 1803+ / Server 2016+ x86_64 | pagefile-backed section + placeholder views | Tier 1, pending runtime verification; compile-checked |
 | Android | `memfd_create` syscall | Tier 2; compile-checked where the target is installed |
 | FreeBSD / NetBSD / OpenBSD / DragonFly | `shm_open` | Tier 2; compile-checked where the target is installed |
