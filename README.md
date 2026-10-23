@@ -86,9 +86,10 @@ No copy-to-front, no two-span parser, and no wrap branch in the parser.
   slice at any `start`/`len`, with no wrap point.
 - `writable()` returns all spare capacity as one contiguous mutable slice at any
   `start`/`len`.
-- `commit(n)` and `consume(n)` are O(1) and never move data. Steady-state reads
-  allocate nothing. The only copies are explicit growth/shrink (one copy of the
-  pending bytes into a fresh mapping) and `extend_from_slice`.
+- `commit(n)` and `consume(n)` are O(1) and never move data. Data is copied
+  only by explicit growth/shrink (one copy of the pending bytes into a fresh
+  mapping), `extend_from_slice`, `Clone`, `Extend`, and `FromIterator`;
+  steady-state reads allocate nothing.
 - Capacity is either zero or a multiple of the platform granularity (see
   below), so `capacity()` is always a true bound.
 - The backing pages are zero-filled by the kernel before first use, so a
@@ -100,9 +101,12 @@ No copy-to-front, no two-span parser, and no wrap branch in the parser.
 The collection face mirrors `VecDeque<u8>`:
 
 - construction: `new`, `with_capacity`, `try_with_capacity`;
-- queue operations: `push_back`, `push_front`, `pop_front`, `pop_back`,
-  `front`, `back`, `front_mut`, `back_mut`, `get`, `get_mut`, plus the
-  `try_push_*` and `_within_capacity` fallible forms;
+- size and status: `len`, `capacity`, `is_empty`, `is_full`;
+- queue operations: `push_back`, `push_front`, `push_back_mut`,
+  `push_front_mut`, `pop_front`, `pop_back`, `front`, `back`, `front_mut`,
+  `back_mut`, `get`, `get_mut`, plus the fallible forms `try_push_back`,
+  `try_push_front`, `try_push_back_within_capacity`, and
+  `try_push_front_within_capacity`;
 - bulk and trimming: `extend_from_slice`, `truncate`, `clear`;
 - capacity: `reserve`, `try_reserve`, `reserve_exact`, `try_reserve_exact`,
   `shrink_to_fit`, `shrink_to`, `capacity_granularity`;
@@ -152,11 +156,11 @@ require `SEC_RESERVE` plus manual commit and is left as a future optimization.
 | Target | Backend | Status |
 | --- | --- | --- |
 | Linux x86_64 / aarch64 | `memfd_create` + `mmap` ×2 | Tier 1; x86_64 runtime-tested in this workspace |
-| macOS x86_64 / aarch64 | `shm_open` + `mmap` ×2 | Tier 1, pending runtime verification; compile-checked |
+| macOS x86_64 / aarch64 | `shm_open` + `mmap` ×2 | Tier 1, pending runtime verification; x86_64 compile-checked here, aarch64 pending native CI |
 | Windows 10 1803+ / Server 2016+ x86_64 | pagefile-backed section + placeholder views | Tier 1, pending runtime verification; compile-checked |
 | Android | `memfd_create` syscall | Tier 2; compile-checked where the target is installed |
 | FreeBSD / NetBSD / OpenBSD / DragonFly | `shm_open` | Tier 2; compile-checked where the target is installed |
-| 32-bit targets | same backends; `MAX_CAPACITY` ≈ 1 GiB | Tier 2 |
+| 32-bit targets | same backends; capacity capped at about 1 GiB | Tier 2 |
 
 Linux is runtime-tested in this workspace, including the randomized
 `VecDeque<u8>` differential model. The macOS and Windows backends are
@@ -165,10 +169,11 @@ run yet, so they are not claimed first-class until it does. Android and the BSDs
 reuse the Linux and macOS backends respectively and are tier 2.
 
 On Windows, `VirtualAlloc2` and `MapViewOfFile3` are resolved at runtime, so the
-binary still loads on older Windows and `try_with_capacity` returns
-`TryReserveError::Unsupported` instead of failing the loader. iOS/tvOS/watchOS,
-wasm, bare metal, and other unsupported target families are rejected at compile
-time with a message naming the supported platforms.
+binary still loads on older Windows and `try_with_capacity` returns a
+`TryReserveError` displaying "mirrored memory is not supported on this
+platform" instead of failing the loader. iOS/tvOS/watchOS, wasm, bare metal, and
+other unsupported target families are rejected at compile time with a message
+naming the supported platforms.
 
 The crate requires Rust 1.85 or newer (edition 2024) on stable.
 
@@ -176,7 +181,8 @@ The crate requires Rust 1.85 or newer (edition 2024) on stable.
 
 `libringbuf` is `#![no_std]`. The library uses `core` and the OS backend
 crates: `bytes` with default features disabled, `libc` on Unix, and
-`windows-sys` on Windows. Tests and benchmarks use `std`.
+`windows-sys` on Windows. Tests (and the benchmark target added later) use
+`std`.
 
 ## Fork is not supported
 
