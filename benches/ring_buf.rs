@@ -6,7 +6,7 @@
 //! pages) and Windows (64 KiB allocation granularity).
 //!
 //! Run the full suite with `cargo bench`, or one quick pass with
-//! `cargo bench -- --quick`.
+//! `cargo bench --bench ring_buf -- --quick`.
 
 use std::hint::black_box;
 

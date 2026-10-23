@@ -10,17 +10,12 @@ keywords = ["ring-buffer", "mmap", "zero-copy", "buffer"]
 categories = ["memory-management", "network-programming"]
 include = ["src/**/*", "Cargo.toml", "README.md", "LICENSE-*", "benches/**/*", "examples/**/*"]
 
-[lib]
-# Nothing in the library is benchmarked through the libtest harness; this
-# keeps `cargo bench` on the criterion target so flags like `--quick` work.
-bench = false
-
 [dependencies]
 bytes = { version = "1.12", default-features = false }
 libc = { version = "0.2", default-features = false }
 
 [dev-dependencies]
-criterion = "0.8"
+criterion = "0.7"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

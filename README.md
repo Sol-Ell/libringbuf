@@ -181,8 +181,7 @@ The crate requires Rust 1.85 or newer (edition 2024) on stable.
 
 `libringbuf` is `#![no_std]`. The library uses `core` and the OS backend
 crates: `bytes` with default features disabled, `libc` on Unix, and
-`windows-sys` on Windows. Tests (and the benchmark target added later) use
-`std`.
+`windows-sys` on Windows. Tests and benchmarks use `std`.
 
 ## Fork is not supported
 
