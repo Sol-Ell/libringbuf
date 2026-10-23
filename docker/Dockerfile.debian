@@ -1,0 +1,19 @@
+# Linux/glibc test image: Debian bookworm with the stable Rust toolchain.
+#
+# Build and run from the repository root:
+#   docker compose build debian
+#   docker compose run --rm debian
+#
+# The checks run when the container starts, so `docker compose build` stays
+# cheap and `docker compose run` is the reproducible verification step. The test
+# commands list their targets explicitly: benches are compiled by clippy
+# --all-targets but are never executed as tests.
+ARG RUST_VERSION=1.99
+FROM rust:${RUST_VERSION}-bookworm
+
+RUN rustup component add rustfmt clippy
+
+WORKDIR /src
+COPY . .
+
+CMD ["sh", "-lc", "set -eu; cargo fmt --all -- --check; cargo clippy --all-targets -- -D warnings; cargo test --lib --bins --tests --examples; cargo test --release --lib --bins --tests --examples; cargo test --doc"]

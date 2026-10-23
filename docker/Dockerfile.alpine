@@ -1,0 +1,17 @@
+# Linux/musl test image: Alpine with the stable Rust toolchain.
+#
+# Build and run from the repository root:
+#   docker compose build alpine
+#   docker compose run --rm alpine
+#
+# This exercises the musl static CRT and Alpine's libc, which is the point of
+# this leg. The command is POSIX sh so it works without bash.
+ARG RUST_VERSION=1.99
+FROM rust:${RUST_VERSION}-alpine
+
+RUN rustup component add rustfmt clippy
+
+WORKDIR /src
+COPY . .
+
+CMD ["sh", "-lc", "set -eu; cargo fmt --all -- --check; cargo clippy --all-targets -- -D warnings; cargo test --lib --bins --tests --examples; cargo test --release --lib --bins --tests --examples; cargo test --doc"]

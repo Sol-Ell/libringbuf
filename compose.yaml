@@ -1,0 +1,29 @@
+name: libringbuf
+
+services:
+  debian:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.debian
+      args:
+        RUST_VERSION: ${RUST_VERSION:-1.99}
+    image: libringbuf-test:debian
+    working_dir: /src
+
+  alpine:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.alpine
+      args:
+        RUST_VERSION: ${RUST_VERSION:-1.99}
+    image: libringbuf-test:alpine
+    working_dir: /src
+
+  valgrind:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.valgrind
+      args:
+        RUST_VERSION: ${RUST_VERSION:-1.99}
+    image: libringbuf-test:valgrind
+    working_dir: /src

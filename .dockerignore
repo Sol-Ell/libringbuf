@@ -1,0 +1,14 @@
+# Keep the build context to the crate sources the image needs.
+#
+# Do NOT ignore these (they are intentionally absent from this file):
+#   benches/   clippy --all-targets compiles the declared [[bench]] target
+#   tests/     integration tests are part of the test matrix
+#   Cargo.lock pinned dependency versions for reproducible container runs
+#
+# Ignore editor/CI/workspace state and build output.
+target/
+.git/
+.github/
+docs/
+.worktrees/
+.superpowers/
