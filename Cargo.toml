@@ -2,11 +2,10 @@
 name = "libringbuf"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Mirrored (magic) ring buffer for zero-copy byte I/O"
 
 [dependencies]
-bytes = { version = "1.12.1", default-features = false }
-libc = { version = "0.2.189", default-features = false }
-num = { version = "0.4.3", default-features = false }
-
-[features]
-std = []
+bytes = { version = "1.12", default-features = false }
+libc = { version = "0.2", default-features = false }

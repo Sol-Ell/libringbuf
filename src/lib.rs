@@ -1,25 +1,12 @@
-// #![no_std]
+#![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(missing_docs)]
 
-// #[cfg(feature = "std")]
-// extern crate std;
-extern crate alloc;
+//! Mirrored (magic) ring buffer for zero-copy byte I/O.
 
-use self::prelude::*;
+#[cfg(test)]
+extern crate std;
 
-pub mod prelude {
-    pub use crate::ring_buf::RingBuf;
+mod error;
 
-    pub(crate) use crate::GLOBAL;
-    pub(crate) use crate::non_null_ext::NonNullExt;
-    pub(crate) use crate::os_alloc::OSAlloc;
-    pub(crate) use crate::sealed::Sealed;
-    pub(crate) use crate::sized_type_properties::SizedTypeProperties;
-}
-
-mod non_null_ext;
-mod os_alloc;
-mod ring_buf;
-mod sealed;
-mod sized_type_properties;
-
-static GLOBAL: OSAlloc = OSAlloc;
+pub use error::TryReserveError;
