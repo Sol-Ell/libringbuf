@@ -79,8 +79,9 @@ pub(crate) fn granularity() -> Result<usize, AllocError> {
 
 /// Returns the current process id.
 ///
-/// The pid is only recorded and checked in debug builds; release builds use
-/// this function nowhere.
+/// `Mapping` records and checks the pid only in debug builds; the macOS/BSD
+/// `shm` backing object also mixes it into the shared-memory name in every
+/// build. Linux release builds never call it, hence the `dead_code` allowance.
 #[allow(dead_code)]
 pub(crate) fn current_pid() -> u32 {
     // SAFETY: `getpid` has no preconditions.
@@ -90,13 +91,23 @@ pub(crate) fn current_pid() -> u32 {
 /// Reads the calling thread's errno value.
 ///
 /// Must be called immediately after the failing libc call, before any other
-/// libc function can overwrite it. The accessor differs by C library: Linux,
-/// Android, and DragonFly expose `__errno_location`, Apple and FreeBSD expose
-/// `__error`, and NetBSD/OpenBSD expose `__errno`.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "dragonfly"))]
+/// libc function can overwrite it. The accessor differs by C library: Linux
+/// and DragonFly expose `__errno_location`, Android/NetBSD/OpenBSD expose
+/// `__errno`, and Apple/FreeBSD expose `__error`.
+#[cfg(any(target_os = "linux", target_os = "dragonfly"))]
 fn errno() -> i32 {
     // SAFETY: `__errno_location` returns a valid pointer to the thread's errno.
     unsafe { *libc::__errno_location() }
+}
+
+/// Reads the calling thread's errno value.
+///
+/// Must be called immediately after the failing libc call, before any other
+/// libc function can overwrite it.
+#[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+fn errno() -> i32 {
+    // SAFETY: `__errno` returns a valid pointer to the thread's errno.
+    unsafe { *libc::__errno() }
 }
 
 /// Reads the calling thread's errno value.
@@ -107,16 +118,6 @@ fn errno() -> i32 {
 fn errno() -> i32 {
     // SAFETY: `__error` returns a valid pointer to the thread's errno.
     unsafe { *libc::__error() }
-}
-
-/// Reads the calling thread's errno value.
-///
-/// Must be called immediately after the failing libc call, before any other
-/// libc function can overwrite it.
-#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
-fn errno() -> i32 {
-    // SAFETY: `__errno` returns a valid pointer to the thread's errno.
-    unsafe { *libc::__errno() }
 }
 
 /// Unmaps a reservation created by `Mapping::new`.
