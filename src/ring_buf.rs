@@ -177,6 +177,66 @@ impl RingBuf {
         }
     }
 
+    /// Returns a reference to the front byte, or `None` if the buffer is
+    /// empty.
+    pub fn front(&self) -> Option<&u8> {
+        self.assert_process();
+        let index = self.get_index(0)?;
+        // SAFETY: `get_index` only returns an index for a readable byte, so the
+        // buffer has a live mapping and `index < cap`. The reference borrows
+        // `self`, which keeps the mapping alive.
+        Some(unsafe { &*self.base_ptr().add(index) })
+    }
+
+    /// Returns a reference to the back byte, or `None` if the buffer is empty.
+    pub fn back(&self) -> Option<&u8> {
+        self.assert_process();
+        let index = self.get_index(self.len.checked_sub(1)?)?;
+        // SAFETY: as in `front`; `get_index` guarantees a readable byte in the
+        // live mapping.
+        Some(unsafe { &*self.base_ptr().add(index) })
+    }
+
+    /// Returns a mutable reference to the front byte, or `None` if the buffer
+    /// is empty.
+    pub fn front_mut(&mut self) -> Option<&mut u8> {
+        self.assert_process();
+        let index = self.get_index(0)?;
+        // SAFETY: `get_index` only returns an index for a readable byte in the
+        // live mapping. `&mut self` makes this the only live reference to it.
+        Some(unsafe { &mut *self.base_ptr().add(index) })
+    }
+
+    /// Returns a mutable reference to the back byte, or `None` if the buffer is
+    /// empty.
+    pub fn back_mut(&mut self) -> Option<&mut u8> {
+        self.assert_process();
+        let index = self.get_index(self.len.checked_sub(1)?)?;
+        // SAFETY: as in `front_mut`; `get_index` guarantees a readable byte in
+        // the live mapping and `&mut self` is exclusive.
+        Some(unsafe { &mut *self.base_ptr().add(index) })
+    }
+
+    /// Returns a reference to the byte at `index`, or `None` if `index` is
+    /// greater than or equal to [`len`](Self::len).
+    pub fn get(&self, index: usize) -> Option<&u8> {
+        self.assert_process();
+        let index = self.get_index(index)?;
+        // SAFETY: `get_index` guarantees the byte is readable and lives inside
+        // the mapping owned by `self`.
+        Some(unsafe { &*self.base_ptr().add(index) })
+    }
+
+    /// Returns a mutable reference to the byte at `index`, or `None` if `index`
+    /// is greater than or equal to [`len`](Self::len).
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut u8> {
+        self.assert_process();
+        let index = self.get_index(index)?;
+        // SAFETY: `get_index` guarantees the byte is readable and lives inside
+        // the mapping owned by `self`; `&mut self` is exclusive.
+        Some(unsafe { &mut *self.base_ptr().add(index) })
+    }
+
     /// Returns all spare capacity as one contiguous mutable slice.
     ///
     /// The slice is empty when the buffer [`is_full`](Self::is_full). Bytes
@@ -238,6 +298,190 @@ impl RingBuf {
         if self.len == 0 {
             self.start = 0;
         }
+    }
+
+    /// Appends `value` to the back of the buffer, growing if it is full.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing overflows the maximum supported capacity or if the
+    /// operating system refuses the new mapping.
+    pub fn push_back(&mut self, value: u8) {
+        self.assert_process();
+        if self.is_full() {
+            self.reserve(1);
+        }
+        self.write_back(value);
+    }
+
+    /// Prepends `value` to the front of the buffer, growing if it is full.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing overflows the maximum supported capacity or if the
+    /// operating system refuses the new mapping.
+    pub fn push_front(&mut self, value: u8) {
+        self.assert_process();
+        if self.is_full() {
+            self.reserve(1);
+        }
+        self.write_front(value);
+    }
+
+    /// Appends `value` to the back of the buffer and returns a mutable
+    /// reference to the stored byte, growing if the buffer is full.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing overflows the maximum supported capacity or if the
+    /// operating system refuses the new mapping.
+    pub fn push_back_mut(&mut self, value: u8) -> &mut u8 {
+        self.assert_process();
+        if self.is_full() {
+            self.reserve(1);
+        }
+        self.write_back(value)
+    }
+
+    /// Prepends `value` to the front of the buffer and returns a mutable
+    /// reference to the stored byte, growing if the buffer is full.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing overflows the maximum supported capacity or if the
+    /// operating system refuses the new mapping.
+    pub fn push_front_mut(&mut self, value: u8) -> &mut u8 {
+        self.assert_process();
+        if self.is_full() {
+            self.reserve(1);
+        }
+        self.write_front(value)
+    }
+
+    /// Removes and returns the front byte, or `None` if the buffer is empty.
+    pub fn pop_front(&mut self) -> Option<u8> {
+        self.assert_process();
+        if self.len == 0 {
+            return None;
+        }
+        let index = self.start;
+        // SAFETY: `len > 0` implies a live mapping, and `start < cap`; the byte
+        // is initialized.
+        let value = unsafe { *self.base_ptr().add(index) };
+        self.start += 1;
+        if self.start >= self.cap {
+            self.start -= self.cap;
+        }
+        self.len -= 1;
+        if self.len == 0 {
+            self.start = 0;
+        }
+        Some(value)
+    }
+
+    /// Removes and returns the back byte, or `None` if the buffer is empty.
+    pub fn pop_back(&mut self) -> Option<u8> {
+        self.assert_process();
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let index = self.start + self.len;
+        // SAFETY: after the decrement, `index = start + len` is the physical
+        // index of the old back byte. `start < cap` and `len < cap`, so
+        // `index < 2 * cap`, which the mirrored mapping covers, and the
+        // mirrored byte is initialized.
+        let value = unsafe { *self.base_ptr().add(index) };
+        if self.len == 0 {
+            self.start = 0;
+        }
+        Some(value)
+    }
+
+    /// Appends `value` to the back of the buffer, growing if needed, and
+    /// returns a mutable reference to the stored byte.
+    ///
+    /// Returns `Err(value)` if growing fails, leaving the buffer unchanged.
+    pub fn try_push_back(&mut self, value: u8) -> Result<&mut u8, u8> {
+        self.assert_process();
+        if self.is_full() && self.try_reserve(1).is_err() {
+            return Err(value);
+        }
+        Ok(self.write_back(value))
+    }
+
+    /// Prepends `value` to the front of the buffer, growing if needed, and
+    /// returns a mutable reference to the stored byte.
+    ///
+    /// Returns `Err(value)` if growing fails, leaving the buffer unchanged.
+    pub fn try_push_front(&mut self, value: u8) -> Result<&mut u8, u8> {
+        self.assert_process();
+        if self.is_full() && self.try_reserve(1).is_err() {
+            return Err(value);
+        }
+        Ok(self.write_front(value))
+    }
+
+    /// Appends `value` to the back of the buffer without growing and returns a
+    /// mutable reference to the stored byte.
+    ///
+    /// Returns `Err(value)` if the buffer is full. This never allocates and
+    /// never changes [`capacity`](Self::capacity).
+    pub fn try_push_back_within_capacity(&mut self, value: u8) -> Result<&mut u8, u8> {
+        self.assert_process();
+        if self.is_full() {
+            return Err(value);
+        }
+        Ok(self.write_back(value))
+    }
+
+    /// Prepends `value` to the front of the buffer without growing and returns
+    /// a mutable reference to the stored byte.
+    ///
+    /// Returns `Err(value)` if the buffer is full. This never allocates and
+    /// never changes [`capacity`](Self::capacity).
+    pub fn try_push_front_within_capacity(&mut self, value: u8) -> Result<&mut u8, u8> {
+        self.assert_process();
+        if self.is_full() {
+            return Err(value);
+        }
+        Ok(self.write_front(value))
+    }
+
+    /// Appends every byte in `src` to the back of the buffer, growing if
+    /// needed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing overflows the maximum supported capacity or if the
+    /// operating system refuses the new mapping.
+    pub fn extend_from_slice(&mut self, src: &[u8]) {
+        self.assert_process();
+        self.reserve(src.len());
+        self.writable()[..src.len()].copy_from_slice(src);
+        self.commit(src.len());
+    }
+
+    /// Shortens the buffer to the first `len` readable bytes.
+    ///
+    /// Does nothing if `len` is greater than or equal to the current
+    /// [`len`](Self::len). The mapping and capacity are retained. When `len` is
+    /// zero the buffer becomes empty and `start` is reset to zero.
+    pub fn truncate(&mut self, len: usize) {
+        self.assert_process();
+        if len < self.len {
+            self.len = len;
+            if self.len == 0 {
+                self.start = 0;
+            }
+        }
+    }
+
+    /// Removes all readable bytes, keeping the mapping and capacity.
+    pub fn clear(&mut self) {
+        self.assert_process();
+        self.len = 0;
+        self.start = 0;
     }
 
     /// Ensures capacity for at least `additional` more bytes.
@@ -336,6 +580,80 @@ impl RingBuf {
         } else {
             index
         }
+    }
+
+    /// Returns the base pointer of the backing mapping.
+    ///
+    /// Callers must keep every offset within `0..2 * cap` and may only
+    /// dereference the pointer when a mapping exists, which is exactly when the
+    /// capacity is non-zero.
+    #[inline]
+    fn base_ptr(&self) -> *mut u8 {
+        match &self.mapping {
+            Some(mapping) => mapping.as_ptr(),
+            None => NonNull::<u8>::dangling().as_ptr(),
+        }
+    }
+
+    /// Returns the physical offset of the readable byte at logical `index`.
+    ///
+    /// Returns `None` when `index` is greater than or equal to `len`.
+    #[inline]
+    fn get_index(&self, index: usize) -> Option<usize> {
+        if index >= self.len {
+            return None;
+        }
+        let offset = self.start + index;
+        // `start < cap` and `index < len <= cap`, so the sum is below `2 * cap`
+        // and needs at most this one wrap.
+        Some(if offset >= self.cap {
+            offset - self.cap
+        } else {
+            offset
+        })
+    }
+
+    /// Writes `value` at the back of the buffer, assuming it has spare
+    /// capacity, and returns a mutable reference to the stored byte.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if the buffer is full.
+    fn write_back(&mut self, value: u8) -> &mut u8 {
+        debug_assert!(!self.is_full(), "write_back requires spare capacity");
+        let index = self.write_index();
+        self.len += 1;
+        // SAFETY: the caller guaranteed spare capacity before the increment, so
+        // `write_index` is below `cap` and the live mapping covers it. The
+        // mapping is alive because a non-full buffer with spare capacity has a
+        // non-zero capacity. `&mut self` makes this the only live reference.
+        let slot = unsafe { &mut *self.base_ptr().add(index) };
+        *slot = value;
+        slot
+    }
+
+    /// Writes `value` at the front of the buffer, assuming it has spare
+    /// capacity, and returns a mutable reference to the stored byte.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if the buffer is full.
+    fn write_front(&mut self, value: u8) -> &mut u8 {
+        debug_assert!(!self.is_full(), "write_front requires spare capacity");
+        self.start = if self.start == 0 {
+            self.cap - 1
+        } else {
+            self.start - 1
+        };
+        self.len += 1;
+        let index = self.start;
+        // SAFETY: the caller guaranteed spare capacity, so the capacity is
+        // non-zero, the mapping is live, and `start < cap`. Wrapping `start`
+        // back by one either stays below `cap` or lands on `cap - 1`, both
+        // inside the mapping. `&mut self` makes this the only live reference.
+        let slot = unsafe { &mut *self.base_ptr().add(index) };
+        *slot = value;
+        slot
     }
 
     /// Rounds `n` up to a multiple of `granularity`, rejecting capacities
@@ -633,6 +951,257 @@ mod tests {
         b.consume(0);
         b.reserve(0);
         assert_eq!(b.capacity(), 0);
+    }
+
+    #[test]
+    fn push_back_pop_front_roundtrip() {
+        let mut b = RingBuf::new();
+        for x in 0..=255u8 {
+            b.push_back(x);
+        }
+        for x in 0..=255u8 {
+            assert_eq!(b.pop_front(), Some(x));
+        }
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn push_front_pop_back_roundtrip() {
+        let mut b = RingBuf::new();
+        for x in 0..=255u8 {
+            b.push_front(x);
+        }
+        for x in 0..=255u8 {
+            assert_eq!(b.pop_back(), Some(x));
+        }
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn queue_wraps() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        for i in 0..g {
+            b.push_back((i % 251) as u8);
+        }
+        for _ in 0..g / 2 {
+            b.pop_front();
+        }
+        for i in 0..g / 2 {
+            b.push_back((i % 251) as u8);
+        }
+        assert_eq!(b.len(), g);
+        let expected = ((g / 2) % 251) as u8;
+        assert_eq!(b.front(), Some(&expected));
+    }
+
+    #[test]
+    fn push_grows_and_preserves_order() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        for i in 0..=g {
+            b.push_back((i % 251) as u8);
+        }
+        assert!(b.capacity() > g);
+        let expected: std::vec::Vec<u8> = (0..=g).map(|i| (i % 251) as u8).collect();
+        assert_eq!(b.as_slice(), &expected[..]);
+    }
+
+    #[test]
+    fn within_capacity_never_grows() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        for i in 0..g {
+            b.push_back((i % 251) as u8);
+        }
+        let cap = b.capacity();
+        assert_eq!(b.try_push_back_within_capacity(7), Err(7));
+        assert_eq!(b.capacity(), cap);
+        assert_eq!(b.len(), g);
+        assert_eq!(b.try_push_front_within_capacity(8), Err(8));
+        assert_eq!(b.capacity(), cap);
+    }
+
+    #[test]
+    fn try_push_grows_when_needed() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        for i in 0..g {
+            b.push_back((i % 251) as u8);
+        }
+        let old = b.capacity();
+        let r = b.try_push_back(42).unwrap();
+        assert_eq!(*r, 42);
+        assert!(b.capacity() >= old);
+        assert_eq!(b.back(), Some(&42));
+    }
+
+    #[test]
+    fn front_back_get_and_mut() {
+        let mut b = RingBuf::new();
+        b.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(b.front(), Some(&1));
+        assert_eq!(b.back(), Some(&3));
+        assert_eq!(b.get(1), Some(&2));
+        assert_eq!(b.get(3), None);
+        *b.front_mut().unwrap() = 9;
+        *b.get_mut(1).unwrap() = 8;
+        assert_eq!(b.as_slice(), &[9, 8, 3]);
+        assert_eq!(b.pop_back(), Some(3));
+        assert_eq!(b.pop_front(), Some(9));
+    }
+
+    #[test]
+    fn truncate_and_clear() {
+        let mut b = RingBuf::new();
+        b.extend_from_slice(&[1, 2, 3, 4]);
+        b.truncate(2);
+        assert_eq!(b.as_slice(), &[1, 2]);
+        b.truncate(10);
+        assert_eq!(b.as_slice(), &[1, 2]);
+        b.truncate(0);
+        assert!(b.is_empty());
+        b.extend_from_slice(&[5, 6]);
+        b.clear();
+        assert!(b.is_empty());
+        assert!(b.capacity() >= 2); // clear keeps capacity
+    }
+
+    #[test]
+    fn extend_from_slice_handles_growth() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        let src: std::vec::Vec<u8> = (0..g + 17).map(|i| (i % 251) as u8).collect();
+        b.extend_from_slice(&src);
+        assert!(b.capacity() >= src.len());
+        assert_eq!(b.as_slice(), &src[..]);
+    }
+
+    #[test]
+    fn push_mut_variants_return_and_write_slots() {
+        let mut b = RingBuf::new();
+        *b.push_back_mut(1) = 11;
+        *b.push_front_mut(2) = 22;
+        assert_eq!(b.as_slice(), &[22, 11]);
+        assert_eq!(*b.back_mut().unwrap(), 11);
+        *b.back_mut().unwrap() = 12;
+        assert_eq!(b.as_slice(), &[22, 12]);
+    }
+
+    #[test]
+    fn try_push_front_and_within_capacity_success() {
+        let mut b = RingBuf::new();
+        assert_eq!(b.try_push_front_within_capacity(1), Err(1));
+        assert_eq!(b.capacity(), 0);
+        *b.try_push_front(2).unwrap() = 20;
+        *b.try_push_back(3).unwrap() = 30;
+        assert_eq!(b.as_slice(), &[20, 30]);
+        let cap = b.capacity();
+        *b.try_push_back_within_capacity(4).unwrap() = 40;
+        *b.try_push_front_within_capacity(5).unwrap() = 50;
+        assert_eq!(b.capacity(), cap); // within-capacity successes do not grow
+        assert_eq!(b.as_slice(), &[50, 20, 30, 40]);
+    }
+
+    #[test]
+    fn empty_ends_return_none() {
+        let mut b = RingBuf::new();
+        assert_eq!(b.front(), None);
+        assert_eq!(b.back(), None);
+        assert_eq!(b.get(0), None);
+        assert!(b.front_mut().is_none());
+        assert!(b.back_mut().is_none());
+        assert!(b.get_mut(0).is_none());
+        assert_eq!(b.pop_front(), None);
+        assert_eq!(b.pop_back(), None);
+        b.extend_from_slice(&[]);
+        assert_eq!(b.capacity(), 0);
+    }
+
+    #[test]
+    fn get_and_back_after_wrap() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        for i in 0..g {
+            b.push_back((i % 251) as u8);
+        }
+        for _ in 0..g / 2 {
+            b.pop_front();
+        }
+        for i in 0..g / 2 {
+            b.push_back((i % 241) as u8);
+        }
+        assert_eq!(b.len(), g);
+        assert_eq!(b.get(0), b.front());
+        assert_eq!(b.get(g - 1), b.back());
+        assert_eq!(b.get(g), None);
+        assert_eq!(b.front(), Some(&(((g / 2) % 251) as u8)));
+        assert_eq!(b.back(), Some(&(((g / 2 - 1) % 241) as u8)));
+    }
+
+    #[test]
+    fn pop_front_wraps_start_with_bytes_remaining() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        for i in 0..g {
+            b.push_back((i % 251) as u8);
+        }
+        for _ in 0..g - 1 {
+            b.pop_front();
+        }
+        // start == g - 1, len == 1; the back push wraps write_index to 0.
+        b.push_back(9);
+        let front = ((g - 1) % 251) as u8;
+        assert_eq!(b.as_slice(), &[front, 9]);
+        assert_eq!(b.pop_front(), Some(front));
+        assert_eq!(b.start, 0); // wrapped from g to 0, not normalized
+        assert_eq!(b.as_slice(), &[9]);
+    }
+
+    #[test]
+    fn pop_back_after_wrap_preserves_order() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        for i in 0..g {
+            b.push_back((i % 251) as u8);
+        }
+        for _ in 0..g / 2 {
+            b.pop_front();
+        }
+        for i in 0..g / 2 {
+            b.push_back((i % 241) as u8);
+        }
+        let expected: std::vec::Vec<u8> = (g / 2..g)
+            .map(|i| (i % 251) as u8)
+            .chain((0..g / 2).map(|i| (i % 241) as u8))
+            .collect();
+        for x in expected.iter().rev() {
+            assert_eq!(b.pop_back(), Some(*x));
+        }
+        assert!(b.is_empty());
+        assert_eq!(b.start, 0);
+    }
+
+    #[test]
+    fn truncate_and_clear_keep_capacity_and_reset_start() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        b.extend_from_slice(&[1, 2, 3, 4]);
+        b.consume(1);
+        assert_eq!(b.as_slice(), &[2, 3, 4]);
+        let cap = b.capacity();
+        b.truncate(2);
+        assert_eq!(b.as_slice(), &[2, 3]);
+        assert_eq!(b.start, 1); // truncate keeps start unless it empties
+        assert_eq!(b.capacity(), cap);
+        b.truncate(0);
+        assert_eq!(b.start, 0);
+        assert_eq!(b.capacity(), cap);
+        b.extend_from_slice(&[5, 6]);
+        b.clear();
+        assert!(b.is_empty());
+        assert_eq!(b.start, 0);
+        assert_eq!(b.capacity(), cap);
     }
 
     #[cfg(debug_assertions)]
