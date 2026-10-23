@@ -7,6 +7,7 @@
 #[cfg(test)]
 extern crate std;
 
+mod buf;
 mod error;
 mod into_iter;
 mod os;

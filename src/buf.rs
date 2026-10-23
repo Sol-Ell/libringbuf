@@ -1,0 +1,152 @@
+//! `bytes::Buf` and `bytes::BufMut` implementations for [`RingBuf`].
+
+use bytes::buf::UninitSlice;
+
+use crate::RingBuf;
+
+impl bytes::Buf for RingBuf {
+    fn remaining(&self) -> usize {
+        self.len()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.as_slice()
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        self.consume(cnt);
+    }
+}
+
+// SAFETY: `BufMut`'s contract only requires that `chunk_mut` and `advance_mut`
+// agree on the amount of writable memory. `remaining_mut` is exactly the spare
+// capacity, `chunk_mut` is exactly that spare region as one `UninitSlice`, and
+// `advance_mut` commits at most the spare capacity (panicking otherwise). The
+// buffer never grows, and the returned memory is mapped and zero-initialized,
+// so callers that write less than they advance cannot trigger UB here.
+unsafe impl bytes::BufMut for RingBuf {
+    fn remaining_mut(&self) -> usize {
+        self.capacity() - self.len()
+    }
+
+    unsafe fn advance_mut(&mut self, cnt: usize) {
+        self.commit(cnt);
+    }
+
+    fn chunk_mut(&mut self) -> &mut UninitSlice {
+        // One call to `writable` yields the whole spare region in a single
+        // span, even when it wraps past the mirror boundary.
+        let spare = self.writable();
+        let ptr = spare.as_mut_ptr();
+        let len = spare.len();
+        // SAFETY: `spare` points to `len` initialized bytes of the live
+        // mirrored mapping owned by `self`, and `&mut self` keeps that mapping
+        // alive and exclusively borrowed for the returned slice's lifetime.
+        unsafe { UninitSlice::from_raw_parts_mut(ptr, len) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::RingBuf;
+    use bytes::{Buf, BufMut};
+
+    #[test]
+    fn buf_reads_and_advances() {
+        let mut b = RingBuf::new();
+        b.extend_from_slice(b"hello");
+        assert_eq!(b.remaining(), 5);
+        assert_eq!(b.chunk(), b"hello");
+        b.advance(2);
+        assert_eq!(b.chunk(), b"llo");
+        assert_eq!(b.remaining(), 3);
+    }
+
+    #[test]
+    fn buf_advance_past_remaining_panics() {
+        let mut b = RingBuf::new();
+        b.extend_from_slice(b"x");
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.advance(2)));
+        assert!(got.is_err());
+    }
+
+    #[test]
+    fn buf_chunk_is_whole_readable_span_when_wrapped() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        b.commit(g);
+        b.consume(g / 2);
+        b.commit(g / 4); // start + len > cap
+        assert_eq!(b.chunk(), b.as_slice());
+        assert_eq!(b.chunk().len(), 3 * g / 4);
+    }
+
+    #[test]
+    fn buf_mut_remaining_is_fixed() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        assert_eq!(b.remaining_mut(), g);
+        b.put_slice(b"abc");
+        assert_eq!(b.remaining_mut(), g - 3);
+        assert_eq!(b.as_slice(), b"abc");
+    }
+
+    #[test]
+    fn buf_mut_chunk_empty_iff_full() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        assert!(b.chunk_mut().len() != 0);
+        b.put_slice(&std::vec![0u8; g]);
+        assert!(b.chunk_mut().len() == 0);
+        assert_eq!(b.remaining_mut(), 0);
+    }
+
+    #[test]
+    fn buf_mut_advance_past_remaining_panics() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            b.advance_mut(g + 1)
+        }));
+        assert!(got.is_err());
+    }
+
+    #[test]
+    fn buf_mut_put_slice_over_capacity_panics() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            b.put_slice(&std::vec![0u8; g + 1]);
+        }));
+        assert!(got.is_err());
+        // bytes 1.12's default put_slice checks remaining_mut before writing,
+        // so the fixed-capacity buffer is unchanged and never grew.
+        assert_eq!(b.len(), 0);
+        assert_eq!(b.capacity(), g);
+    }
+
+    #[test]
+    fn buf_mut_zero_capacity() {
+        let mut b = RingBuf::new();
+        assert_eq!(b.remaining_mut(), 0);
+        assert!(b.chunk_mut().len() == 0);
+        unsafe { b.advance_mut(0) };
+        assert_eq!(b.len(), 0);
+    }
+
+    #[test]
+    fn buf_mut_advance_mut_commits_written_bytes() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        b.commit(g);
+        b.consume(g / 2);
+        b.commit(g / 4); // wrapped: start + len > cap
+        let spare = b.chunk_mut().len();
+        assert_eq!(spare, g - 3 * g / 4);
+        b.chunk_mut().copy_from_slice(&std::vec![0xab; spare]);
+        unsafe { b.advance_mut(2) };
+        assert_eq!(b.len(), 3 * g / 4 + 2);
+        assert_eq!(b.remaining_mut(), g - (3 * g / 4 + 2));
+        assert_eq!(&b.as_slice()[3 * g / 4..], &[0xab, 0xab]);
+    }
+}
