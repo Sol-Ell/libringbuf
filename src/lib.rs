@@ -8,5 +8,6 @@
 extern crate std;
 
 mod error;
+mod os;
 
 pub use error::TryReserveError;
