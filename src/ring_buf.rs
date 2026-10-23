@@ -1,8 +1,11 @@
 //! Mirrored ring buffer storage, spans, and capacity management.
 
+use core::fmt;
+use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use core::slice;
 
+use crate::IntoIter;
 use crate::TryReserveError;
 use crate::os::{Mapping, granularity};
 
@@ -51,7 +54,6 @@ unsafe impl Sync for RingBuf {}
 
 impl RingBuf {
     /// Creates an empty `RingBuf` with capacity zero and no allocation.
-    #[allow(clippy::new_without_default)] // `Default` arrives with the collection traits in Task 7.
     pub fn new() -> Self {
         Self {
             mapping: None,
@@ -175,6 +177,18 @@ impl RingBuf {
             // a valid empty slice; it is never dereferenced.
             None => unsafe { slice::from_raw_parts_mut(NonNull::<u8>::dangling().as_ptr(), 0) },
         }
+    }
+
+    /// Returns an iterator over the readable bytes in logical order.
+    #[inline]
+    pub fn iter(&self) -> slice::Iter<'_, u8> {
+        self.as_slice().iter()
+    }
+
+    /// Returns a mutable iterator over the readable bytes in logical order.
+    #[inline]
+    pub fn iter_mut(&mut self) -> slice::IterMut<'_, u8> {
+        self.as_mut_slice().iter_mut()
     }
 
     /// Returns a reference to the front byte, or `None` if the buffer is
@@ -761,6 +775,123 @@ impl RingBuf {
     }
 }
 
+/// Creates an empty buffer with capacity zero and no allocation.
+impl Default for RingBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Formats the readable bytes as a list, like `VecDeque<u8>`.
+impl fmt::Debug for RingBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// Clones the readable bytes into a new buffer.
+///
+/// The new capacity is rounded up from [`len`](RingBuf::len), so it is not
+/// necessarily the source capacity. Like `VecDeque::clone`, this panics if
+/// the allocation for the new mapping fails.
+impl Clone for RingBuf {
+    fn clone(&self) -> Self {
+        let mut out = Self::with_capacity(self.len());
+        out.extend_from_slice(self.as_slice());
+        out
+    }
+}
+
+/// Compares the readable bytes, ignoring capacity.
+impl PartialEq for RingBuf {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for RingBuf {}
+
+/// Dereferences to exactly the readable bytes, so slice indexing and methods
+/// work directly on the buffer.
+impl Deref for RingBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// Dereferences mutably to exactly the readable bytes.
+impl DerefMut for RingBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+/// Appends every byte from the iterator to the back of the buffer.
+///
+/// Reserves the iterator's lower size hint before pushing; the buffer may
+/// still grow beyond that while extending. Panics if growing fails.
+impl Extend<u8> for RingBuf {
+    fn extend<I: IntoIterator<Item = u8>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        self.reserve(iter.size_hint().0);
+        for value in iter {
+            self.push_back(value);
+        }
+    }
+}
+
+/// Appends a copy of every byte from the iterator to the back of the buffer.
+///
+/// Delegates to [`Extend<u8>`] after copying the bytes.
+impl<'a> Extend<&'a u8> for RingBuf {
+    fn extend<I: IntoIterator<Item = &'a u8>>(&mut self, iter: I) {
+        self.extend(iter.into_iter().copied());
+    }
+}
+
+/// Collects bytes into a buffer, starting empty and extending it in order.
+///
+/// The buffer grows as needed and panics if growing fails.
+impl FromIterator<u8> for RingBuf {
+    fn from_iter<I: IntoIterator<Item = u8>>(iter: I) -> Self {
+        let mut out = Self::new();
+        out.extend(iter);
+        out
+    }
+}
+
+/// Consumes the buffer and yields its readable bytes as owned [`IntoIter`].
+impl IntoIterator for RingBuf {
+    type Item = u8;
+    type IntoIter = IntoIter;
+
+    fn into_iter(self) -> IntoIter {
+        IntoIter::new(self)
+    }
+}
+
+/// Iterates over the readable bytes by shared reference.
+impl<'a> IntoIterator for &'a RingBuf {
+    type Item = &'a u8;
+    type IntoIter = slice::Iter<'a, u8>;
+
+    fn into_iter(self) -> slice::Iter<'a, u8> {
+        self.iter()
+    }
+}
+
+/// Iterates over the readable bytes by mutable reference.
+impl<'a> IntoIterator for &'a mut RingBuf {
+    type Item = &'a mut u8;
+    type IntoIter = slice::IterMut<'a, u8>;
+
+    fn into_iter(self) -> slice::IterMut<'a, u8> {
+        self.iter_mut()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1202,6 +1333,199 @@ mod tests {
         assert!(b.is_empty());
         assert_eq!(b.start, 0);
         assert_eq!(b.capacity(), cap);
+    }
+
+    #[test]
+    fn iter_and_iter_mut() {
+        let mut b = RingBuf::new();
+        b.extend_from_slice(&[1, 2, 3]);
+        assert!(b.iter().copied().eq([1, 2, 3]));
+        for x in b.iter_mut() {
+            *x += 10;
+        }
+        assert_eq!(b.as_slice(), &[11, 12, 13]);
+    }
+
+    #[test]
+    fn into_iter_owned_and_double_ended() {
+        let mut b = RingBuf::new();
+        b.extend_from_slice(&[1, 2, 3, 4]);
+        let mut it = b.into_iter();
+        assert_eq!(it.next(), Some(1));
+        assert_eq!(it.next_back(), Some(4));
+        assert_eq!(it.len(), 2);
+        assert_eq!(it.collect::<std::vec::Vec<_>>(), [2, 3]);
+    }
+
+    #[test]
+    fn extend_and_from_iter() {
+        let mut b = RingBuf::new();
+        b.extend([1, 2]);
+        b.extend([&3, &4]);
+        let c: RingBuf = [5u8, 6].into_iter().collect();
+        assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
+        assert_eq!(c.as_slice(), &[5, 6]);
+    }
+
+    #[test]
+    fn clone_and_eq() {
+        let mut b = RingBuf::new();
+        b.extend_from_slice(&[1, 2, 3]);
+        let c = b.clone();
+        assert_eq!(b, c);
+        assert_eq!(c.as_slice(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn debug_is_a_list() {
+        let mut b = RingBuf::new();
+        b.extend_from_slice(&[1, 2]);
+        assert_eq!(std::format!("{b:?}"), "[1, 2]");
+    }
+
+    #[test]
+    fn into_iterator_by_ref() {
+        let mut b = RingBuf::new();
+        b.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            (&b).into_iter().copied().collect::<std::vec::Vec<_>>(),
+            [1, 2, 3]
+        );
+        for x in &mut b {
+            *x += 1;
+        }
+        assert_eq!(b.as_slice(), &[2, 3, 4]);
+    }
+
+    #[test]
+    fn default_is_empty() {
+        assert!(RingBuf::default().is_empty());
+    }
+
+    #[test]
+    fn deref_and_index() {
+        let mut b = RingBuf::new();
+        b.extend_from_slice(&[10, 20, 30]);
+        assert_eq!(b[1], 20);
+        assert_eq!(&b[..2], &[10, 20]);
+        assert_eq!(b.len(), 3); // inherent method wins over slice's
+    }
+
+    #[test]
+    fn iter_on_empty_buffer_is_empty() {
+        let b = RingBuf::new();
+        assert_eq!(b.iter().next(), None);
+        assert_eq!(b.iter().len(), 0);
+        let mut b = RingBuf::new();
+        assert!(b.iter_mut().next().is_none());
+    }
+
+    #[test]
+    fn iter_mut_over_wrapped_span() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        for i in 0..g {
+            b.push_back((i % 251) as u8);
+        }
+        for _ in 0..g / 2 {
+            b.pop_front();
+        }
+        b.extend_from_slice(&[1, 2]);
+        assert!(b.start + b.len > b.capacity()); // readable span wraps
+        let before: std::vec::Vec<u8> = b.as_slice().to_vec();
+        for x in b.iter_mut() {
+            *x = x.wrapping_add(1);
+        }
+        let expected: std::vec::Vec<u8> = before.iter().map(|x| x.wrapping_add(1)).collect();
+        assert_eq!(b.as_slice(), &expected[..]);
+    }
+
+    #[test]
+    fn deref_exposes_readable_bytes_across_wrap() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        for i in 0..g {
+            b.push_back((i % 251) as u8);
+        }
+        for _ in 0..g / 2 {
+            b.pop_front();
+        }
+        b.extend_from_slice(&[9, 8]);
+        let expected: std::vec::Vec<u8> =
+            (g / 2..g).map(|i| (i % 251) as u8).chain([9, 8]).collect();
+        assert_eq!(&b[..], &expected[..]);
+        assert_eq!(b[g / 2], 9);
+        assert_eq!(&b[..3], &expected[..3]);
+        assert!(b.starts_with(&expected[..2])); // slice method through `Deref`
+        assert_eq!(b.len(), expected.len());
+    }
+
+    #[test]
+    fn clone_copies_contents_and_rounds_capacity() {
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(4 * g);
+        b.extend_from_slice(&[1, 2, 3]);
+        let c = b.clone();
+        assert_eq!(c.as_slice(), &[1, 2, 3]);
+        assert_eq!(b, c);
+        assert!(c.capacity() >= c.len());
+        assert!(c.capacity() < b.capacity());
+    }
+
+    #[test]
+    fn clone_and_default_of_empty_are_zero_capacity() {
+        let b = RingBuf::new();
+        let c = b.clone();
+        assert!(c.is_empty());
+        assert_eq!(c.capacity(), 0);
+        let d = RingBuf::default();
+        assert!(d.is_empty());
+        assert_eq!(d.capacity(), 0);
+    }
+
+    #[test]
+    fn eq_compares_only_contents() {
+        let g = RingBuf::capacity_granularity();
+        let mut a = RingBuf::with_capacity(4 * g);
+        let mut b = RingBuf::new();
+        a.extend_from_slice(&[1, 2, 3]);
+        b.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(a, b);
+        assert_ne!(a.capacity(), b.capacity());
+        b.push_back(4);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn debug_of_empty_and_wrapped() {
+        assert_eq!(std::format!("{:?}", RingBuf::new()), "[]");
+        let g = RingBuf::capacity_granularity();
+        let mut b = RingBuf::with_capacity(g);
+        for i in 0..g {
+            b.push_back((i % 251) as u8);
+        }
+        for _ in 0..g / 2 {
+            b.pop_front();
+        }
+        b.extend_from_slice(&[7]);
+        let expected: std::vec::Vec<u8> = (g / 2..g).map(|i| (i % 251) as u8).chain([7]).collect();
+        assert_eq!(std::format!("{b:?}"), std::format!("{expected:?}"));
+    }
+
+    #[test]
+    fn extend_reserves_lower_size_hint() {
+        let mut b = RingBuf::new();
+        let items: std::vec::Vec<u8> = (0..17).map(|i| i as u8).collect();
+        b.extend(items.iter().copied());
+        assert!(b.capacity() >= items.len());
+        assert_eq!(b.as_slice(), &items[..]);
+    }
+
+    #[test]
+    fn from_iter_empty_is_empty_and_unallocated() {
+        let b: RingBuf = core::iter::empty::<u8>().collect();
+        assert!(b.is_empty());
+        assert_eq!(b.capacity(), 0);
     }
 
     #[cfg(debug_assertions)]
