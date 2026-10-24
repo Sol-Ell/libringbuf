@@ -51,9 +51,9 @@ fn retain_matches_vec_on_a_panicking_predicate() {
     }));
     assert!(result.is_err());
     let ids: Vec<u8> = b.iter().map(|d| d.0).collect();
-    assert_eq!(ids, [0, 2, 4, 5]); // kept + unprocessed
-    assert_eq!(b.len(), 4);
-    assert_eq!(drops.load(Ordering::SeqCst), 2); // rejected 1 and current 3
+    assert_eq!(ids, [0, 2, 3, 4, 5]); // kept + unprocessed; current 3 stays
+    assert_eq!(b.len(), 5);
+    assert_eq!(drops.load(Ordering::SeqCst), 1); // rejected 1 only
     drop(b);
     assert_eq!(drops.load(Ordering::SeqCst), 6);
 }
@@ -133,8 +133,8 @@ fn retain_zst_keep_all_drop_all_and_panicking_predicate() {
     drop(b);
     assert_eq!(zst_drops(), 4);
 
-    // A panicking predicate drops only the value being examined; the
-    // unexamined tail is retained.
+    // A panicking predicate drops no value: the value being examined and the
+    // unexamined tail both stay in the buffer.
     reset_zst_drops();
     let mut b: RingBuf<Zst> = RingBuf::new();
     for _ in 0..4 {
@@ -144,8 +144,8 @@ fn retain_zst_keep_all_drop_all_and_panicking_predicate() {
         b.retain(|_| panic!("stop"));
     }));
     assert!(result.is_err());
-    assert_eq!(b.len(), 3);
-    assert_eq!(zst_drops(), 1);
+    assert_eq!(b.len(), 4);
+    assert_eq!(zst_drops(), 0);
     drop(b);
     assert_eq!(zst_drops(), 4);
 }

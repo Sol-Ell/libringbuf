@@ -859,9 +859,9 @@ fn retain_matches_vec_on_a_panicking_predicate() {
     }));
     assert!(result.is_err());
     let ids: Vec<u8> = b.iter().map(|d| d.0).collect();
-    assert_eq!(ids, [0, 2, 4, 5]); // kept + unprocessed
-    assert_eq!(b.len(), 4);
-    assert_eq!(drops.load(Ordering::SeqCst), 2); // rejected 1 and current 3
+    assert_eq!(ids, [0, 2, 3, 4, 5]); // kept + unprocessed; current 3 stays
+    assert_eq!(b.len(), 5);
+    assert_eq!(drops.load(Ordering::SeqCst), 1); // rejected 1 only
     drop(b);
     assert_eq!(drops.load(Ordering::SeqCst), 6);
 }
