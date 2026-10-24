@@ -316,8 +316,9 @@ Semantics notes:
   3. **fallback**: allocate a new ring with capacity `len()` and push the mapped
      elements.
   It panics on allocation failure, or for an over-aligned `U` with elements.
-  A panic in `f` drops the converted `U` side and the unconverted `T` side
-  exactly once in every path. Fallible mapping is
+  A panic in `f` drops the converted `U` side (prefix when shrinking, suffix
+  when growing) and the unconverted `T` side exactly once in every path; the
+  `T` moved into `f` is owned and dropped by `f`. Fallible mapping is
   `into_iter().map(f).collect::<Result<RingBuf<U>, E>>()` (allocating); there is
   deliberately no fallible in-place variant, because a mid-conversion error
   cannot restore the source.
@@ -535,8 +536,10 @@ Spare slots are never exposed as `&[T]` or `&mut [T]`; only as
 - `split_off` / `append`: elements move between buffers; no drop runs.
 - `map`: on the in-place path, each `T` is moved into `f` and each returned `U`
   is written into the same slot; on the allocating path, `f`'s results are
-  pushed into a new ring. No `T` or `U` is dropped on success; a panic drops the
-  converted prefix and the unconverted suffix exactly once on both paths.
+  pushed into a new ring. The guard drops neither converted `T` nor `U`: `f`
+  owns each `T` it receives and drops it unless it moves it into `U`. A panic
+  drops the converted `U` side and unconverted `T` side exactly once on both
+  paths.
 - `Drop for RingBuf<T>`: drop the `len` live elements, then `Mapping<T>` drops
   (unmaps) the reservation.
 - `Clone`: clones element by element into a fresh buffer; if a clone panics, the
@@ -611,9 +614,26 @@ drops both sides exactly once and unmaps. A zero-capacity sentinel is cast to
 **2. Different-size relocation.** Otherwise, if `P > 0`, `S > 0`,
 `P % S == 0`, `P / S > 0`, `align_of::<U>() <= G`, and `len <= P / S`, the same
 backing object is reused and the elements are relocated in place. First
-normalize `start` to zero with one bitwise `ptr::copy` of the `len` live `T`
-values to offset zero; the source may overlap the destination, so this is a
-memmove and the stale source bytes are abandoned without drops. Then:
+normalize `start` to zero using the `VecDeque::make_contiguous` segmentation,
+so every move stays in element indices `0..cap` of view 1 and never depends on
+the second-view alias. With `a = cap - start` (tail segment), `h = start + len -
+cap` (wrapped head segment), and `free = cap - len`:
+
+- if the live span does not wrap (`start + len <= cap`), move
+  `[start, start + len)` to zero with one overlapping `ptr::copy`;
+- otherwise, if `free >= a`, move the head to `[a, a + h)` and then the tail to
+  `[0, a)`; else if `free >= h`, move the tail to `[h, h + a)`, the head to
+  `[len, len + h)`, and finally the contiguous `[h, len + h)` down to zero; else
+  if `a > h`, move the head to `[free, free + h)`, rotate the live
+  `[free, cap)` left by `h`, and move it down to zero; else move the tail to
+  `[h, h + a)` and rotate the live `[0, len)` right by `a`.
+
+A single `ptr::copy(base.add(start), base, len)` is not enough for a wrapped
+span: the destination `[0, len)` aliases the source's second-view portion, so a
+forward memmove overwrites wrapped head elements before they are read. In every
+case above, the stale source bytes are abandoned without drops.
+
+Then `start = 0` and:
 
 - if `S < size_of::<T>()`: compact front-to-back, reading `T` at `i * S_T` and
   writing `U` at `i * S`; writes trail reads;

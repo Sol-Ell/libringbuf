@@ -1151,7 +1151,8 @@ fn shrink_relocation_panic_drops_both_sides_once() {
         });
     }));
     assert!(result.is_err());
-    assert_eq!(S16_DROPS.with(Cell::get), 3); // current 3 + suffix 4,5
+    // Every S16 reaches the closure: converted 0,1,2, current 3, guard suffix 4,5.
+    assert_eq!(S16_DROPS.with(Cell::get), 6);
     assert_eq!(S8_DROPS.with(Cell::get), 3); // converted prefix 0,1,2
 }
 
@@ -1172,7 +1173,8 @@ fn grow_relocation_panic_drops_both_sides_once() {
         });
     }));
     assert!(result.is_err());
-    assert_eq!(S8_DROPS.with(Cell::get), 4); // prefix 0,1,2 + current 3
+    // Every S8 reaches the closure: converted tail 5,4, current 3, guard prefix 0,1,2.
+    assert_eq!(S8_DROPS.with(Cell::get), 6);
     assert_eq!(S16_DROPS.with(Cell::get), 2); // converted suffix 4,5
 }
 
@@ -1201,10 +1203,11 @@ fn success_moves_non_copy_drop_types_once() {
         b.push_back(T(i, t_drops.clone()));
     }
     let out = b.map(|t| U(t.0, u_drops.clone()));
-    assert_eq!(t_drops.load(Ordering::SeqCst), 0);
+    // The closure owns each T; it drops T at the end of the call.
+    assert_eq!(t_drops.load(Ordering::SeqCst), 4);
     assert_eq!(u_drops.load(Ordering::SeqCst), 0);
     drop(out);
-    assert_eq!(t_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(t_drops.load(Ordering::SeqCst), 4);
     assert_eq!(u_drops.load(Ordering::SeqCst), 4);
 }
 
@@ -1226,7 +1229,8 @@ fn panic_in_the_in_place_path_drops_both_sides_once() {
         });
     }));
     assert!(result.is_err());
-    assert_eq!(t_drops.load(Ordering::SeqCst), 3); // current 3 + suffix 4,5
+    // Every T reaches the closure: converted 0,1,2, current 3, guard suffix 4,5.
+    assert_eq!(t_drops.load(Ordering::SeqCst), 6);
     assert_eq!(u_drops.load(Ordering::SeqCst), 3); // converted prefix 0,1,2
 }
 
@@ -1256,7 +1260,8 @@ fn panic_in_the_allocating_path_drops_both_sides_once() {
         });
     }));
     assert!(result.is_err());
-    assert_eq!(t_drops.load(Ordering::SeqCst), 3);
+    // Converted 0,1,2 + current 3 + source suffix 4,5 all reach the closure/drop path.
+    assert_eq!(t_drops.load(Ordering::SeqCst), 6);
     assert_eq!(w_drops.load(Ordering::SeqCst), 3);
 }
 
@@ -1289,9 +1294,10 @@ fn zst_maps_reuse_when_possible_and_allocate_otherwise() {
     }
     let out = b.map(|_| ZU);
     assert_eq!(out.len(), 3);
+    assert_eq!(ZT_DROPS.load(Ordering::SeqCst), 3); // closure owns each ZT
     drop(out);
     assert_eq!(ZU_DROPS.load(Ordering::SeqCst), 3);
-    assert_eq!(ZT_DROPS.load(Ordering::SeqCst), 0);
+    assert_eq!(ZT_DROPS.load(Ordering::SeqCst), 3);
 
     ZT_DROPS.store(0, Ordering::SeqCst);
     let mut b = RingBuf::<ZT>::new();
@@ -1367,7 +1373,14 @@ Expected: missing method.
   ```
 - Same-size path: move the mapping out with `ManuallyDrop`; walk the live span front to back at the original `start`. The guard tracks `(u_prefix = i, hole = i, u_suffix_start = len)`; on panic it drops the `U` prefix, skips the hole, drops the `T` suffix, and unmaps. On success cast with the original capacity and preserve `start` and `len`.
 - Relocation path (`shrink = s_u < s_t`, `new_cap = p / s_u`):
-  - Normalize `start` to zero: if `start != 0 && len != 0`, `ptr::copy(base.add(start), base, len)` (overlapping memmove; stale source bytes are abandoned, not dropped), then set `start = 0`.
+  - Normalize `start` to zero using the `VecDeque::make_contiguous` segmentation, so every copy stays in element indices `0..cap` of view 1 and never relies on the second-view alias:
+    - unwrapped (`start + len <= cap`): `ptr::copy(base.add(start), base, len)` (one overlapping move);
+    - wrapped: let `a = cap - start` (tail segment), `h = start + len - cap` (wrapped head segment), and `free = cap - len`. Then:
+      - if `free >= a`, move the head to `[a, a + h)` and the tail to `[0, a)`;
+      - else if `free >= h`, move the tail to `[h, h + a)`, the head to `[len, len + h)`, then the now-contiguous `[h, len + h)` down to zero;
+      - else if `a > h`, move the head to `[free, free + h)`, rotate the live `[free, cap)` left by `h`, then move it down to zero;
+      - else move the tail to `[h, h + a)` and rotate the live `[0, len)` right by `a`.
+  - Set `start = 0`; stale source bytes are abandoned, not dropped. (A single `ptr::copy(base.add(start), base, len)` is not sufficient when the span wraps: the destination `[0, len)` aliases the source's second-view portion, and a forward memmove clobbers head elements before they are read.)
   - Move the mapping out with `ManuallyDrop`.
   - Shrink: loop `i = 0..len`; before `f` set `(u_prefix = i, hole = i, u_suffix_start = len)`; read `T` at `i * s_t`, call `f`, write `U` at `i * s_u`; after success set `u_prefix = i + 1, hole = None`.
   - Grow: loop `i = (0..len).rev()`; before `f` set `(u_prefix = 0, hole = i, u_suffix_start = i + 1)`; read `T` at `i * s_t`, call `f`, write `U` at `i * s_u`; after success set `u_suffix_start = i, hole = None`.

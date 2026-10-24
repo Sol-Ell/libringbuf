@@ -7,7 +7,7 @@
 //!
 //! [`RingBuf<T>`]: crate::RingBuf
 
-use core::mem::size_of;
+use core::mem::{ManuallyDrop, size_of};
 use core::ptr::NonNull;
 
 use crate::error::AllocError;
@@ -99,6 +99,43 @@ impl<T> Mapping<T> {
         }
     }
 
+    /// Reinterprets this mapping as a reservation of `cap` `U` elements.
+    ///
+    /// The reservation itself is unchanged: the byte length, the recorded
+    /// process id, and (for non-zero-sized types) the base address are kept, so
+    /// dropping the returned mapping releases exactly the same memory. For
+    /// non-zero-sized `T` and `U` this requires `cap * size_of::<U>()` to equal
+    /// `self.cap * size_of::<T>()`; zero-capacity and zero-sized mappings use a
+    /// dangling, properly aligned pointer instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the byte length of the reservation would change and neither
+    /// type is zero-sized. That means a caller computed a capacity for the
+    /// wrong element size; reusing the mapping would unmap the wrong length.
+    pub(crate) fn cast_with_cap<U>(self, cap: usize) -> Mapping<U> {
+        if size_of::<T>() != 0 && size_of::<U>() != 0 {
+            assert_eq!(
+                cap * size_of::<U>(),
+                self.cap * size_of::<T>(),
+                "an in-place cast must keep the mapping's byte length"
+            );
+        }
+        // Move the source out without running its `Drop` (which would unmap).
+        let this = ManuallyDrop::new(self);
+        let base = if cap == 0 || size_of::<U>() == 0 {
+            NonNull::<U>::dangling()
+        } else {
+            this.base.cast::<U>()
+        };
+        Mapping {
+            base,
+            cap,
+            #[cfg(debug_assertions)]
+            pid: this.pid,
+        }
+    }
+
     /// Corrupts the recorded pid so tests can exercise [`Self::assert_process`].
     #[cfg(all(test, debug_assertions))]
     pub(crate) fn poison_pid_for_test(&mut self) {
@@ -159,6 +196,25 @@ mod tests {
         // SAFETY: `m` owns a live `cap` byte first view.
         let bytes = unsafe { core::slice::from_raw_parts(m.as_ptr(), cap) };
         assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn cast_with_cap_keeps_the_reservation() {
+        let cap = granularity().unwrap() / 2; // `cap` u16 elements fill one page.
+        let m = Mapping::<u16>::new(cap).unwrap();
+        let base = m.as_ptr();
+        let m = m.cast_with_cap::<u32>(cap / 2);
+        assert_eq!(m.len(), cap / 2);
+        assert_eq!(m.as_ptr().cast::<u16>(), base);
+        // Dropping `m` unmaps the same `2 * granularity` bytes it started with.
+    }
+
+    #[test]
+    fn cast_with_cap_uses_a_sentinel_for_zero_and_zst() {
+        let empty = Mapping::<u8>::empty().cast_with_cap::<u64>(0);
+        assert_eq!(empty.len(), 0);
+        let zst = Mapping::<Zst>::empty().cast_with_cap::<Zst>(usize::MAX);
+        assert_eq!(zst.len(), usize::MAX);
     }
 
     #[test]

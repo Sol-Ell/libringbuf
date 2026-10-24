@@ -1,7 +1,8 @@
 //! Mirrored ring buffer storage, spans, and capacity management.
 
-use core::mem::{MaybeUninit, align_of, needs_drop, size_of};
+use core::mem::{ManuallyDrop, MaybeUninit, align_of, needs_drop, size_of};
 use core::ptr;
+use core::ptr::NonNull;
 use core::slice;
 
 use crate::TryReserveError;
@@ -1297,6 +1298,354 @@ impl<T> RingBuf<T> {
         self.shrink_to(0);
     }
 
+    /// Converts every readable element with `f`, returning a buffer of the new
+    /// element type.
+    ///
+    /// Elements are visited and stored in logical order. `map` chooses one of
+    /// three strategies:
+    ///
+    /// 1. **Same-size reuse.** If `T` and `U` have the same size and `U` is no
+    ///    more aligned than the platform granularity, the mapping is reused in
+    ///    place. Capacity, start index, and length are preserved and no
+    ///    allocation happens.
+    /// 2. **Relocation.** If the mirror period `capacity() * size_of::<T>()` is
+    ///    a non-zero multiple of `size_of::<U>()`, the elements fit in the
+    ///    resulting capacity `period / size_of::<U>()`, and `U`'s alignment is
+    ///    supported, the same mapping is reused and the elements are relocated
+    ///    in place. The returned buffer has capacity `period / size_of::<U>()`
+    ///    and starts at index zero; its length is unchanged.
+    /// 3. **Allocation fallback.** Otherwise a fresh buffer with capacity for
+    ///    `len()` elements is allocated, and the mapped values are pushed into
+    ///    it in logical order.
+    ///
+    /// Zero-sized types never allocate. A conversion between two zero-sized
+    /// types only changes the element count; a zero-sized/non-zero-sized
+    /// transition uses the fallback (which allocates only for the non-zero
+    /// sized side).
+    ///
+    /// If `f` panics, the converted and unconverted elements are dropped
+    /// exactly once and the backing mapping is released. If a destructor also
+    /// panics while cleaning up, the remaining elements may leak, as they do
+    /// during a panicking `Vec` drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fallback allocation fails, for example when
+    /// `align_of::<U>()` exceeds the platform granularity and at least one
+    /// element must be stored. A panic in `f` also propagates.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use libringbuf::RingBuf;
+    ///
+    /// let mut buf = RingBuf::new();
+    /// buf.extend_from_slice(&[1u8, 2, 3]);
+    /// let mapped: RingBuf<u32> = buf.map(u32::from);
+    /// assert_eq!(mapped.as_slice(), &[1, 2, 3]);
+    /// ```
+    pub fn map<U, F>(self, f: F) -> RingBuf<U>
+    where
+        F: FnMut(T) -> U,
+    {
+        self.assert_process();
+        let s_t = Self::SIZE;
+        let s_u = size_of::<U>();
+        let old_cap = self.capacity();
+        // Byte length of one mirror period. It is zero for a zero-sized `T`
+        // (`old_cap` is `usize::MAX` there, but the product is zero) and for a
+        // zero-capacity buffer.
+        let p = old_cap * s_t;
+        let same = s_t == s_u;
+        let same_reuse =
+            same && (old_cap == 0 || s_t == 0 || align_of::<U>() <= Self::capacity_granularity());
+        let relocatable = !same_reuse
+            && p > 0
+            && s_u > 0
+            && p % s_u == 0
+            && p / s_u > 0
+            && align_of::<U>() <= Self::capacity_granularity()
+            && self.len <= p / s_u;
+        let out = if same_reuse {
+            self.map_same_size(f)
+        } else if relocatable {
+            self.map_relocated(f, p / s_u)
+        } else {
+            self.map_allocating(f)
+        };
+        #[cfg(debug_assertions)]
+        out.debug_assert_invariants();
+        out
+    }
+
+    /// Implements the same-size path of [`map`](Self::map).
+    ///
+    /// The live span is converted slot by slot at the original `start`, so the
+    /// mapping keeps its capacity and start index. `U` is either zero-sized or
+    /// no more aligned than the mapping, so the cast pointer is valid.
+    fn map_same_size<U, F>(self, mut f: F) -> RingBuf<U>
+    where
+        F: FnMut(T) -> U,
+    {
+        let cap = self.capacity();
+        let start = self.start;
+        let len = self.len;
+        // The mapping moves to the guard below; `this` must never be dropped as
+        // a `RingBuf`, because its elements are then owned by the guard.
+        let this = ManuallyDrop::new(self);
+        // SAFETY: `this` is `ManuallyDrop`, so the mapping is never dropped
+        // through it. Reading the field moves the sole owner out exactly once.
+        let mapping = unsafe { ptr::read(&this.mapping) };
+        let t_base = mapping.as_ptr();
+        let u_base = if cap == 0 || size_of::<U>() == 0 {
+            NonNull::<U>::dangling().as_ptr()
+        } else {
+            t_base.cast::<U>()
+        };
+        let mut guard = MapGuard {
+            mapping: Some(mapping),
+            t_base,
+            u_base,
+            offset: start,
+            len,
+            u_prefix: 0,
+            hole: None,
+            u_suffix_start: len,
+            finished: false,
+        };
+        let mut i = 0;
+        while i < len {
+            // Account for the in-flight slot before reading it: its `T` is
+            // moved into `f`, so the guard must neither drop it nor treat the
+            // slot as still uninitialized after a successful write.
+            guard.u_prefix = i;
+            guard.hole = Some(i);
+            guard.u_suffix_start = len;
+            // SAFETY: for a non-zero-sized `T`, `start < cap` and `len <= cap`
+            // put `start + i` below `2 * cap`, so the slot is in one of the two
+            // views of the live mapping and holds an initialized `T` owned by
+            // this buffer (which is consumed by value, making it the only
+            // owner). For a zero-sized `T` the dangling base is aligned and
+            // `read` touches no memory.
+            let value = unsafe { ptr::read(t_base.add(start + i)) };
+            let mapped = f(value);
+            // SAFETY: the same slot is spare now (its `T` was moved into `f`)
+            // and is large enough for a same-sized `U`; `u_base` is aligned for
+            // `U` (or dangling for a zero-sized `U`). `write` initializes the
+            // slot without dropping whatever bytes remained there.
+            unsafe { ptr::write(u_base.add(start + i), mapped) };
+            guard.u_prefix = i + 1;
+            guard.hole = None;
+            i += 1;
+        }
+        let mapping = guard
+            .mapping
+            .take()
+            .expect("the map guard owns the mapping");
+        // Disarm before the cast so the guard's `Drop` does not drop the
+        // freshly converted `U` elements or unmap the mapping a second time.
+        guard.finished = true;
+        let mapping = mapping.cast_with_cap::<U>(cap);
+        RingBuf {
+            mapping,
+            start,
+            len,
+        }
+    }
+
+    /// Implements the relocation path of [`map`](Self::map).
+    ///
+    /// `new_cap` is `period / size_of::<U>()`, so the mapping's byte length is
+    /// unchanged and `Mapping::cast_with_cap` can reinterpret it. The live
+    /// elements are first moved to physical index zero, then converted in the
+    /// direction that never overwrites an unread `T`: forward when shrinking,
+    /// backward when growing.
+    fn map_relocated<U, F>(mut self, mut f: F, new_cap: usize) -> RingBuf<U>
+    where
+        F: FnMut(T) -> U,
+    {
+        debug_assert!(size_of::<T>() != 0 && size_of::<U>() != 0);
+        debug_assert!(size_of::<T>() != size_of::<U>());
+        debug_assert!(new_cap > 0 && self.len <= new_cap);
+        self.normalize_start();
+        debug_assert_eq!(self.start, 0);
+        let len = self.len;
+        // The mapping moves to the guard below; `this` must never be dropped as
+        // a `RingBuf`, because its elements are then owned by the guard.
+        let this = ManuallyDrop::new(self);
+        // SAFETY: `this` is `ManuallyDrop`, so the mapping is never dropped
+        // through it. Reading the field moves the sole owner out exactly once.
+        let mapping = unsafe { ptr::read(&this.mapping) };
+        let t_base = mapping.as_ptr();
+        let u_base = t_base.cast::<U>();
+        let mut guard = MapGuard {
+            mapping: Some(mapping),
+            t_base,
+            u_base,
+            offset: 0,
+            len,
+            u_prefix: 0,
+            hole: None,
+            u_suffix_start: len,
+            finished: false,
+        };
+        if size_of::<U>() < size_of::<T>() {
+            // Shrinking: destination slot `i` starts at or before source slot
+            // `i`, so writing it never touches an unread `T`.
+            let mut i = 0;
+            while i < len {
+                guard.u_prefix = i;
+                guard.hole = Some(i);
+                guard.u_suffix_start = len;
+                // SAFETY: normalization put the `len` initialized `T` values at
+                // element offsets `0..len` of the live mapping. `i < len`, so
+                // this slot is initialized and owned by this buffer. For a
+                // zero-sized type this path is unreachable.
+                let value = unsafe { ptr::read(t_base.add(i)) };
+                let mapped = f(value);
+                // SAFETY: shrinking writes `U` at `i * size_of::<U>()`, which
+                // lies inside the source `T` slot `i` just read, so it cannot
+                // overwrite any unread `T`.
+                unsafe { ptr::write(u_base.add(i), mapped) };
+                guard.u_prefix = i + 1;
+                guard.hole = None;
+                i += 1;
+            }
+        } else {
+            // Growing: process back to front. Destination slot `i` starts at or
+            // after source slot `i`, so a write only reaches already-read slots.
+            debug_assert!(size_of::<U>() > size_of::<T>());
+            let mut i = len;
+            while i > 0 {
+                i -= 1;
+                guard.u_prefix = 0;
+                guard.hole = Some(i);
+                guard.u_suffix_start = i + 1;
+                // SAFETY: normalization put the `len` initialized `T` values at
+                // element offsets `0..len` of the live mapping. `i < len`, so
+                // this slot is initialized and owned by this buffer.
+                let value = unsafe { ptr::read(t_base.add(i)) };
+                let mapped = f(value);
+                // SAFETY: `len * size_of::<U>() <= period`, so the destination
+                // stays inside one view of the live mapping. Its start is at or
+                // after source slot `i`; slots above `i` were already read in
+                // this backward loop, so no unread `T` is overwritten.
+                unsafe { ptr::write(u_base.add(i), mapped) };
+                guard.u_suffix_start = i;
+                guard.hole = None;
+            }
+        }
+        let mapping = guard
+            .mapping
+            .take()
+            .expect("the map guard owns the mapping");
+        // Disarm before the cast so the guard's `Drop` does not drop the
+        // freshly converted `U` elements or unmap the mapping a second time.
+        guard.finished = true;
+        let mapping = mapping.cast_with_cap::<U>(new_cap);
+        RingBuf {
+            mapping,
+            start: 0,
+            len,
+        }
+    }
+
+    /// Implements the allocation fallback of [`map`](Self::map).
+    ///
+    /// The source is consumed through its owning iterator, so a panic in `f`
+    /// drops the destination prefix with `out` and the source remainder with
+    /// the iterator. `with_capacity` panics before any element moves when `U`'s
+    /// alignment is unsupported; `self` then drops normally.
+    fn map_allocating<U, F>(self, mut f: F) -> RingBuf<U>
+    where
+        F: FnMut(T) -> U,
+    {
+        let mut out = RingBuf::<U>::with_capacity(self.len());
+        for value in self {
+            out.push_back(f(value));
+        }
+        out
+    }
+
+    /// Moves the `len` live `T` values to physical element index zero.
+    ///
+    /// The live span may wrap the mirror seam. Every move below stays inside
+    /// element indices `0..cap` of the first view, so it never relies on the
+    /// second view aliasing the first; a copy whose source and destination
+    /// overlap uses `ptr::copy` (memmove). The stale source bytes left behind
+    /// are abandoned, not dropped, and each logical value ends up at exactly
+    /// one destination index.
+    fn normalize_start(&mut self) {
+        let cap = self.mapping.len();
+        let start = self.start;
+        let len = self.len;
+        if start == 0 || len == 0 {
+            return;
+        }
+        debug_assert!(Self::SIZE != 0);
+        let base = self.mapping.as_ptr();
+        if start + len <= cap {
+            // No wrap: a single overlapping move within the first view.
+            // SAFETY: `start + len <= cap`, so both spans lie in the live
+            // `cap`-element first view, and `len` initialized values are moved
+            // bitwise. `ptr::copy` handles the overlapping ranges.
+            unsafe { ptr::copy(base.add(start), base, len) };
+            self.start = 0;
+            return;
+        }
+        // The live span is two segments: `A` in `start..cap` (length `a`) and
+        // the wrapped head `B` in `0..h`; the logical order is A then B.
+        let a = cap - start;
+        let h = start + len - cap;
+        let free = cap - len;
+        if free >= a {
+            // Enough free space behind B: move B into its destination first,
+            // then copy A down. `B`'s destination ends at or before `start`.
+            // SAFETY: `[a, a + h)` and `[0, h)` lie inside the first view and
+            // `ptr::copy` handles their overlap. `A`'s destination `[0, a)` is
+            // disjoint from `[start, cap)` because `a <= start` here.
+            unsafe {
+                ptr::copy(base, base.add(a), h);
+                ptr::copy_nonoverlapping(base.add(start), base, a);
+            }
+        } else if free >= h {
+            // Enough free space in front of A: move A behind B, move B after
+            // it, then shift the now-contiguous pair down to zero.
+            // SAFETY: every span below ends at or before `cap`; the first and
+            // third copies may overlap and use `ptr::copy`, and `B`'s
+            // destination `[len, len + h)` starts at or after its source end.
+            unsafe {
+                ptr::copy(base.add(start), base.add(h), a);
+                ptr::copy_nonoverlapping(base, base.add(len), h);
+                ptr::copy(base.add(h), base, len);
+            }
+        } else if a > h {
+            // Not enough free space on either side. Move B just behind the free
+            // area, so `[free, cap)` is contiguous B then A, rotate that live
+            // slice, then shift it down to zero.
+            // SAFETY: `[free, free + h)` ends at `start`, so it cannot clobber
+            // A. `[free, cap)` has exactly `len` initialized elements, and the
+            // final overlapping copy stays inside the first view.
+            unsafe {
+                ptr::copy(base, base.add(free), h);
+                slice::from_raw_parts_mut(base.add(free), len).rotate_left(h);
+                ptr::copy(base.add(free), base, len);
+            }
+        } else {
+            // Symmetric case: move A directly behind B, giving the contiguous
+            // range `[0, len)` as B then A, then rotate it into A then B.
+            // SAFETY: source and destination spans lie inside the first view,
+            // so the overlapping move is a plain memmove. After it, `[0, len)`
+            // holds exactly `len` initialized values, which `rotate_right`
+            // rearranges bitwise.
+            unsafe {
+                ptr::copy(base.add(start), base.add(h), a);
+                slice::from_raw_parts_mut(base, len).rotate_right(a);
+            }
+        }
+        self.start = 0;
+    }
+
     /// Asserts, in debug builds, that the mapping belongs to the current
     /// process.
     ///
@@ -1602,6 +1951,90 @@ impl<T> RingBuf<T> {
             return Err(TryReserveError::capacity_overflow());
         }
         Ok(rounded / Self::SIZE)
+    }
+}
+
+/// Drops the elements a partially completed `map` conversion still owns and
+/// releases the backing mapping.
+///
+/// The converted side is the `U` prefix when shrinking (and for same-size
+/// conversion), or the `U` suffix when growing. The in-flight `T` has already
+/// been moved into `f`, so the guard skips its slot and drops only the
+/// unconverted `T` regions on either side of it. The mapping is released after
+/// the element drops; if a destructor panics, unwinding drops the local mapping
+/// handle too, so the reservation is still released and the remaining elements
+/// leak, as during a panicking `Vec` drop.
+struct MapGuard<T, U> {
+    mapping: Option<Mapping<T>>,
+    t_base: *mut T,
+    u_base: *mut U,
+    offset: usize,
+    len: usize,
+    u_prefix: usize,
+    hole: Option<usize>,
+    u_suffix_start: usize,
+    finished: bool,
+}
+
+impl<T, U> Drop for MapGuard<T, U> {
+    fn drop(&mut self) {
+        let mapping = self.mapping.take();
+        if !self.finished {
+            // SAFETY: the fields describe a consistent conversion state. The
+            // `U` regions `[0, u_prefix)` and `[u_suffix_start, len)` hold
+            // initialized values written by the loop; the `T` regions
+            // `[u_prefix, hole)` and `(hole, u_suffix_start)` hold initialized
+            // values that were not moved into `f`; the `hole` itself was moved
+            // into `f` and is skipped. All offsets are relative to `offset`,
+            // which keeps the spans inside the live mapping. Each element
+            // belongs to exactly one region and is dropped once.
+            unsafe {
+                drop_span(self.u_base, self.offset, self.offset + self.u_prefix);
+                drop_span(
+                    self.u_base,
+                    self.offset + self.u_suffix_start,
+                    self.offset + self.len,
+                );
+                if let Some(hole) = self.hole {
+                    drop_span(self.t_base, self.offset + self.u_prefix, self.offset + hole);
+                    drop_span(
+                        self.t_base,
+                        self.offset + hole + 1,
+                        self.offset + self.u_suffix_start,
+                    );
+                }
+            }
+        }
+        // If one of the destructors above panicked, `mapping` is dropped by
+        // unwinding here, releasing the reservation after the element drops.
+        drop(mapping);
+    }
+}
+
+/// Drops the initialized `X` values in `start..end`.
+///
+/// # Safety
+///
+/// For a non-zero-sized `X`, `base` must point into a live allocation that
+/// contains `end` initialized `X` values at element offsets `0..end`. The
+/// caller must own each value in the range exactly once.
+unsafe fn drop_span<X>(base: *mut X, start: usize, end: usize) {
+    if start >= end || !needs_drop::<X>() {
+        return;
+    }
+    let ptr = if size_of::<X>() == 0 {
+        NonNull::<X>::dangling().as_ptr()
+    } else {
+        // SAFETY: `start < end`, and the caller guarantees `base` covers `end`
+        // elements, so this offset is inside the allocation.
+        unsafe { base.add(start) }
+    };
+    // SAFETY: `ptr` points to `end - start` initialized `X` values owned by the
+    // caller; for a zero-sized `X` the dangling pointer is aligned and no
+    // memory is touched. Dropping them in place leaves the stale bytes outside
+    // the logical span alone.
+    unsafe {
+        ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr, end - start));
     }
 }
 
@@ -2019,5 +2452,44 @@ mod tests {
         b.mapping.poison_pid_for_test();
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.as_slice()));
         assert!(got.is_err());
+    }
+
+    #[test]
+    fn normalize_start_covers_every_span_shape() {
+        let cap = RingBuf::<u64>::with_capacity(1).capacity();
+        assert_eq!(
+            cap % 32,
+            0,
+            "the shapes require a granularity multiple of 32"
+        );
+        let shapes: [(usize, usize); 6] = [
+            (cap / 8, cap / 8),            // free >= a
+            (3 * cap / 4, cap / 32),       // free < a, free >= h
+            (3 * cap / 4, 3 * (cap / 16)), // free < a, free < h, a > h
+            (cap / 4, cap / 2 + cap / 16), // free < a, free < h, a < h
+            (cap / 2, cap / 2),            // full, a == h
+            (3 * cap / 4, 0),              // non-wrapped, start > 0
+        ];
+        for (kept, pushed) in shapes {
+            let start = cap - kept;
+            let mut b = RingBuf::<u64>::with_capacity(1);
+            for i in 0..cap {
+                b.push_back(i as u64);
+            }
+            for _ in 0..start {
+                assert!(b.pop_front().is_some());
+            }
+            for i in 0..pushed {
+                b.push_back(10_000 + i as u64);
+            }
+            assert_eq!((b.start, b.len()), (start, kept + pushed));
+            let expected: std::vec::Vec<u64> = (start..cap)
+                .map(|x| x as u64)
+                .chain((0..pushed).map(|i| 10_000 + i as u64))
+                .collect();
+            b.normalize_start();
+            assert_eq!(b.start, 0, "normalization must reset start");
+            assert_eq!(b.as_slice(), &expected[..], "kept={kept} pushed={pushed}");
+        }
     }
 }
