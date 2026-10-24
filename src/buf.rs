@@ -19,7 +19,8 @@ impl bytes::Buf for RingBuf<u8> {
             "cannot advance past remaining: {cnt} > {}",
             self.len()
         );
-        self.drop_front(cnt);
+        // Dropping the temporary `Drain` removes exactly the first `cnt` bytes.
+        drop(self.drain(..cnt));
     }
 }
 

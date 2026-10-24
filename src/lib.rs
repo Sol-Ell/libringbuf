@@ -7,12 +7,14 @@
 extern crate std;
 
 mod buf;
+mod drain;
 mod error;
 mod into_iter;
 mod mapping;
 mod os;
 mod ring_buf;
 
+pub use drain::Drain;
 pub use error::TryReserveError;
 pub use into_iter::IntoIter;
 pub use ring_buf::RingBuf;

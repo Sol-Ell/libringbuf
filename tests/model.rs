@@ -5,8 +5,8 @@
 //! buffer's observable state after every step. Besides the core push/pop and
 //! capacity operations it exercises the inspection and manipulation surface:
 //! `front`/`back`/`get`, the iterators, `resize`/`resize_with`, the fallible
-//! pushes, `split_off`/`append`, `insert`/`remove`, and the `swap_remove_*`
-//! pair.
+//! pushes, `split_off`/`append`, `insert`/`remove`, the `swap_remove_*` pair,
+//! and partially consumed `drain` ranges in both directions.
 //!
 //! `every_reachable_start_len_boundary` walks the wrap boundary shapes
 //! (`len == 0`, `len == cap`, `start + len == cap`, `start + len > cap`) through
@@ -289,7 +289,7 @@ fn randomized_against_vecdeque() {
     check_state(0, "initial state", &buf, &model, &history, g);
 
     for step in 1..=OPERATIONS {
-        let mut kind = rng.below(21);
+        let mut kind = rng.below(22);
         // The value-returning removal operations need a live element; when the
         // buffer is empty, fall back to a push instead of testing a panic here
         // (surface.rs pins the panic behavior directly).
@@ -819,7 +819,62 @@ fn randomized_against_vecdeque() {
                     },
                 );
             }
-            _ => unreachable!("rng.below(21) returned {kind}"),
+            21 => {
+                let start = rng.below(model.len() + 1);
+                let end = start + rng.below(model.len() - start + 1);
+                let take_front = rng.below(end - start + 1);
+                let take_back = rng.below(end - start - take_front + 1);
+                op =
+                    format!("drain({start}..{end}) taking {take_front} front and {take_back} back");
+                let capacity_before = buf.capacity();
+                guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| {
+                        let mut drained = buf.drain(start..end);
+                        let mut expected = model.drain(start..end);
+                        let mut got = Vec::new();
+                        let mut want = Vec::new();
+                        for _ in 0..take_front {
+                            got.push(drained.next().expect("drain yielded too few front items"));
+                            want.push(
+                                expected
+                                    .next()
+                                    .expect("model drain yielded too few front items"),
+                            );
+                        }
+                        for _ in 0..take_back {
+                            got.push(
+                                drained
+                                    .next_back()
+                                    .expect("drain yielded too few back items"),
+                            );
+                            want.push(
+                                expected
+                                    .next_back()
+                                    .expect("model drain yielded too few back items"),
+                            );
+                        }
+                        // The unyielded remainder is dropped here (and by the
+                        // model's drain), which must leave both sides in sync.
+                        drop(drained);
+                        drop(expected);
+                        assert_eq!(got, want, "drain contents mismatch");
+                    },
+                );
+                if buf.capacity() != capacity_before {
+                    panic!(
+                        "{}\ndrain changed capacity from {} to {}",
+                        failure_context(step, &op, &buf, &model, &history),
+                        capacity_before,
+                        buf.capacity(),
+                    );
+                }
+            }
+            _ => unreachable!("rng.below(22) returned {kind}"),
         }
 
         check_state(step, &op, &buf, &model, &history, g);

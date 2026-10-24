@@ -567,40 +567,65 @@ impl<T> RingBuf<T> {
         self.truncate(0);
     }
 
-    /// Drops the first `n` readable elements and advances the start index.
+    /// Detaches the logical range `start..end` for [`Drain`](crate::Drain) and
+    /// returns the mapping base pointer plus the absolute `[front, back)`
+    /// element indices of the detached elements.
     ///
-    /// This is the dropping prefix operation behind the optional `bytes`
-    /// integration's `Buf::advance`. It is safe because the first `n` elements
-    /// of a buffer with `n <= len` are initialized.
+    /// The caller must pass a normalized, in-bounds range (`start <= end <=
+    /// len`); [`drain`](Self::drain) validates it before calling this. The
+    /// readable length is lowered before returning, so the buffer stays
+    /// consistent even if the returned iterator is forgotten.
     ///
-    /// # Panics
-    ///
-    /// Panics if `n` is greater than [`len`](Self::len).
-    pub(crate) fn drop_front(&mut self, n: usize) {
+    /// A prefix range advances `start`, a suffix range only lowers `len`, and a
+    /// middle range rotates the live span left so the detached elements sit at
+    /// the now-spare end of the mapping. Zero-sized elements track counts only.
+    pub(crate) fn detach_range(&mut self, start: usize, end: usize) -> (*mut T, usize, usize) {
         self.assert_process();
-        assert!(
-            n <= self.len,
-            "cannot drop {n} elements from a buffer holding {}",
-            self.len
-        );
-        if n == 0 {
-            #[cfg(debug_assertions)]
-            self.debug_assert_invariants();
-            return;
-        }
+        debug_assert!(start <= end, "drain start must not exceed drain end");
+        debug_assert!(end <= self.len, "drain end must not exceed len");
+        let base = self.mapping.as_ptr();
         let old_start = self.start;
-        self.len -= n;
+        let old_len = self.len;
+        let count = end - start;
+        let (front, back) = if start == 0 {
+            // Prefix (or the whole buffer): the drained block is the front of
+            // the live span, so advance `start` over it and lower the length.
+            // A zero-sized `T` keeps `start` at zero.
+            let front = old_start;
+            let back = old_start + count;
+            if Self::SIZE != 0 && count != 0 {
+                let mut new_start = old_start + count;
+                if new_start >= self.mapping.len() {
+                    new_start -= self.mapping.len();
+                }
+                self.start = new_start;
+            }
+            self.len = old_len - count;
+            (front, back)
+        } else if end == old_len {
+            // Suffix: the drained block is the back of the live span, so
+            // `start` stays where it is and only the length is lowered.
+            let front = old_start + start;
+            let back = old_start + old_len;
+            self.len = old_len - count;
+            (front, back)
+        } else {
+            // Middle: rotate the tail left so that the live order becomes
+            // prefix + tail and the drained block moves to the now-spare end
+            // of the mapping. Zero-sized elements have no bytes to move.
+            if Self::SIZE != 0 {
+                self.as_mut_slice()[start..old_len].rotate_left(count);
+            }
+            let new_len = old_len - count;
+            self.len = new_len;
+            (old_start + new_len, old_start + old_len)
+        };
         if self.len == 0 {
             self.start = 0;
-        } else if Self::SIZE != 0 {
-            self.start += n;
-            if self.start >= self.mapping.len() {
-                self.start -= self.mapping.len();
-            }
         }
-        self.drop_range(old_start, n);
         #[cfg(debug_assertions)]
         self.debug_assert_invariants();
+        (base, front, back)
     }
 
     /// Appends a clone of every element in `src` to the back of the buffer,

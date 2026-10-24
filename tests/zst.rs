@@ -29,7 +29,7 @@ fn zst_capacity_is_max_and_never_allocates() {
 }
 
 #[test]
-fn zst_push_pop_truncate_and_drop_counts() {
+fn zst_push_pop_drain_and_drop_counts() {
     assert_eq!(drops(), 0);
     let mut b = RingBuf::<Zst>::new();
     b.push_back(Zst);
@@ -37,7 +37,8 @@ fn zst_push_pop_truncate_and_drop_counts() {
     assert_eq!(b.len(), 2);
     drop(b.pop_front());
     assert_eq!(drops(), 1);
-    b.truncate(0);
+    // Dropping the drain iterator drops the elements it did not yield.
+    drop(b.drain(..));
     assert_eq!(drops(), 2);
     assert_eq!(b.len(), 0);
 }
