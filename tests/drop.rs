@@ -224,3 +224,42 @@ fn wrapped_insert_remove_and_swap_remove_drop_exactly_once() {
     // Created: `cap` initial elements + one pushed + one inserted.
     assert_eq!(n.load(Ordering::SeqCst), cap + 2);
 }
+
+#[test]
+fn retain_moves_kept_elements_and_drops_rejected_once() {
+    let n = counter();
+    let mut b = RingBuf::new();
+    b.reserve(4);
+    let cap = b.capacity();
+    assert!(cap >= 4);
+
+    for i in 0..cap {
+        b.push_back(D(i as u32, n.clone()));
+    }
+
+    // Pop the front half and refill so the live span wraps the seam.
+    let freed = cap / 2;
+    for _ in 0..freed {
+        drop(b.pop_front().unwrap());
+    }
+    for i in 0..freed {
+        b.push_back(D(i as u32, n.clone()));
+    }
+    assert_eq!(n.load(Ordering::SeqCst), freed);
+
+    let kept: Vec<u32> = (freed..cap)
+        .chain(0..freed)
+        .filter(|value| value % 3 == 0)
+        .map(|value| value as u32)
+        .collect();
+    b.retain(|d| d.0 % 3 == 0);
+
+    // Kept elements move bitwise; only the rejected ones run their destructor.
+    assert_eq!(b.iter().map(|d| d.0).collect::<Vec<_>>(), kept);
+    assert_eq!(b.len(), kept.len());
+    assert_eq!(n.load(Ordering::SeqCst), freed + cap - kept.len());
+
+    drop(b);
+    // Created: `cap` initial elements + `freed` refilled elements.
+    assert_eq!(n.load(Ordering::SeqCst), cap + freed);
+}

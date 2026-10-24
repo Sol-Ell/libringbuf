@@ -628,6 +628,224 @@ impl<T> RingBuf<T> {
         (base, front, back)
     }
 
+    /// Retains only the elements for which `f` returns `true`.
+    ///
+    /// Elements are visited in logical order and the surviving elements keep
+    /// their relative order. Rejected elements are dropped as they are found.
+    /// The mapping and capacity are unchanged, and `start` stays where it is
+    /// unless the buffer becomes empty.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `f` panics. The element being examined and every rejected
+    /// element before it are dropped; the kept elements and the elements not yet
+    /// examined remain in order, and no element is dropped twice.
+    pub fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&T) -> bool,
+    {
+        self.retain_mut(|value| f(value));
+    }
+
+    /// Retains only the elements for which `f` returns `true`, allowing `f` to
+    /// mutate the values it keeps.
+    ///
+    /// Elements are visited in logical order and the surviving elements keep
+    /// their relative order. Rejected elements are dropped as they are found.
+    /// The mapping and capacity are unchanged, and `start` stays where it is
+    /// unless the buffer becomes empty. For a zero-sized `T`, only the element
+    /// count changes, but `f` is still called once per element.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `f` panics. The element being examined and every rejected
+    /// element before it are dropped; the kept elements and the elements not yet
+    /// examined remain in order, and no element is dropped twice.
+    pub fn retain_mut<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&mut T) -> bool,
+    {
+        self.assert_process();
+        let original_len = self.len;
+        if original_len == 0 {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
+            return;
+        }
+
+        if Self::SIZE == 0 {
+            /// Restores the element count on the zero-sized path, dropping the
+            /// in-flight value if the predicate panicked while examining it.
+            struct ZstRetainGuard<'a, T> {
+                buf: &'a mut RingBuf<T>,
+                processed: usize,
+                rejected: usize,
+                in_flight: bool,
+                original_len: usize,
+            }
+
+            impl<T> Drop for ZstRetainGuard<'_, T> {
+                fn drop(&mut self) {
+                    if self.in_flight {
+                        // SAFETY: `original_len > 0` reached this guard, and
+                        // every value of an inhabited zero-sized type is the
+                        // same value. `Mapping::as_ptr` is dangling but aligned
+                        // for `T`, so dropping a zero-sized value through it
+                        // touches no memory.
+                        unsafe { ptr::drop_in_place(self.buf.mapping.as_ptr()) };
+                        self.rejected += 1;
+                        self.in_flight = false;
+                    }
+                    self.buf.len = self.original_len - self.rejected;
+                    self.buf.start = 0;
+                    #[cfg(debug_assertions)]
+                    self.buf.debug_assert_invariants();
+                }
+            }
+
+            let mut guard = ZstRetainGuard {
+                buf: self,
+                processed: 0,
+                rejected: 0,
+                in_flight: false,
+                original_len,
+            };
+            // The guard owns the count while the predicate runs, so a panic
+            // cannot make `Drop for RingBuf` drop an element twice.
+            guard.buf.len = 0;
+            while guard.processed < original_len {
+                guard.in_flight = true;
+                // SAFETY: `T` is zero-sized and the dangling base is aligned,
+                // so a reference to it is valid without touching memory. The
+                // buffer holds at least one value (`original_len > 0`), which
+                // proves `T` is inhabited; every inhabited zero-sized type has
+                // exactly one value.
+                let value = unsafe { &mut *guard.buf.mapping.as_ptr() };
+                let keep = f(value);
+                guard.in_flight = false;
+                guard.processed += 1;
+                if !keep {
+                    // Count the rejected value before running its destructor,
+                    // so a panicking `Drop` cannot make the guard revisit it.
+                    guard.rejected += 1;
+                    // SAFETY: as above; the rejected value is dropped exactly
+                    // once and is no longer part of the restored count.
+                    unsafe { ptr::drop_in_place(guard.buf.mapping.as_ptr()) };
+                }
+            }
+        } else {
+            /// Shifts the unchecked tail over the holes and restores `len` when
+            /// `retain_mut` leaves early (a panicking predicate or destructor),
+            /// so the buffer never observes an element twice.
+            struct RetainGuard<'a, T> {
+                buf: &'a mut RingBuf<T>,
+                base: *mut T,
+                processed: usize,
+                deleted: usize,
+                in_flight: Option<usize>,
+                original_len: usize,
+            }
+
+            impl<T> Drop for RetainGuard<'_, T> {
+                fn drop(&mut self) {
+                    let in_flight = self.in_flight.take();
+                    // SAFETY: an `in_flight` index is a live, initialized
+                    // element inside the live mapping; `ptr::read` moves it out
+                    // before the tail shift can reuse its slot. Zero-sized
+                    // types use the guard above instead.
+                    let in_flight_value =
+                        in_flight.map(|index| unsafe { ptr::read(self.base.add(index)) });
+                    let removed = self.deleted + in_flight.is_some() as usize;
+                    let read = in_flight.map_or(self.processed, |index| index + 1);
+                    if removed != 0 {
+                        let write = read - removed;
+                        // SAFETY: `read` is the first unchecked index and
+                        // `write` is the first hole, so `write < read`; the
+                        // overlapping move is therefore a `memmove`. Both spans
+                        // lie in one period of the live mirrored mapping and are
+                        // initialized, and the move is bitwise, so every
+                        // surviving element is owned exactly once.
+                        unsafe {
+                            ptr::copy(
+                                self.base.add(read),
+                                self.base.add(write),
+                                self.original_len - read,
+                            );
+                        }
+                    }
+                    self.buf.len = self.original_len - removed;
+                    if self.buf.len == 0 {
+                        self.buf.start = 0;
+                    }
+                    #[cfg(debug_assertions)]
+                    self.buf.debug_assert_invariants();
+                    // Drop the in-flight element last: every surviving element
+                    // is already in its final place and `len` is consistent.
+                    drop(in_flight_value);
+                }
+            }
+
+            // SAFETY: `start` is inside the live mapping and `start + len` is
+            // at most `2 * cap`, so the whole live span is contiguous at `base`
+            // even when it crosses the mirror seam.
+            let base = unsafe { self.mapping.as_ptr().add(self.start) };
+            // The guard owns the element accounting while the predicate runs.
+            // `Drop for RingBuf` must not observe holes or moved-out elements if
+            // the predicate panics.
+            self.len = 0;
+            let mut guard = RetainGuard {
+                buf: self,
+                base,
+                processed: 0,
+                deleted: 0,
+                in_flight: None,
+                original_len,
+            };
+            while guard.processed < original_len {
+                let index = guard.processed;
+                // SAFETY: `index < original_len`, so `base + index` is a live
+                // initialized element of the contiguous live span (including
+                // across the seam). `&mut` is unique here because the predicate
+                // only sees this one element.
+                let element = unsafe { &mut *guard.base.add(index) };
+                guard.in_flight = Some(index);
+                let keep = f(element);
+                guard.in_flight = None;
+                if keep {
+                    if guard.deleted != 0 {
+                        let write = index - guard.deleted;
+                        // SAFETY: `write < index` because at least one earlier
+                        // element was deleted, so the single-element source and
+                        // destination do not overlap. Both are inside the live
+                        // mapping; the destination is a hole, so writing the
+                        // moved value there initializes it without dropping
+                        // anything. Ownership moves bitwise.
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                guard.base.add(index),
+                                guard.base.add(write),
+                                1,
+                            );
+                        }
+                    }
+                    guard.processed += 1;
+                } else {
+                    // Advance the counters before running the destructor, so a
+                    // panicking `Drop` cannot make the guard revisit the value.
+                    guard.processed += 1;
+                    guard.deleted += 1;
+                    // SAFETY: `index` holds a live element owned by the buffer
+                    // and it will not be part of the final span, so dropping it
+                    // exactly once here is correct. The slot becomes spare.
+                    unsafe {
+                        ptr::drop_in_place(guard.base.add(index));
+                    }
+                }
+            }
+            drop(guard);
+        }
+    }
+
     /// Appends a clone of every element in `src` to the back of the buffer,
     /// growing if needed.
     ///
@@ -1777,6 +1995,36 @@ mod tests {
         assert!(b.is_empty());
         assert_eq!(b.start, 0);
         assert_eq!(b.capacity(), cap);
+    }
+
+    #[test]
+    fn retain_keeps_nonzero_start_and_wrapped_order() {
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
+        fill_spare(&mut b, g, |i| (i % 251) as u8);
+        pop_front_n(&mut b, g / 2);
+        fill_spare(&mut b, g / 2, |i| (i % 241) as u8);
+        assert!(b.start + b.len > b.capacity(), "the live span must wrap");
+        let start = b.start;
+        let before: std::vec::Vec<u8> = b.as_slice().to_vec();
+
+        b.retain(|value| value % 2 == 0);
+
+        let expected: std::vec::Vec<u8> = before.iter().copied().filter(|x| x % 2 == 0).collect();
+        assert_eq!(b.start, start, "retain must not move the front");
+        assert_eq!(b.as_slice(), &expected[..]);
+
+        // The shortened span keeps its nonzero start, so the next write index
+        // may still wrap; pushing must not clobber a survivor.
+        let kept_len = b.len();
+        b.push_back(7);
+        assert_eq!(b.len(), kept_len + 1);
+        assert_eq!(b.back(), Some(&7));
+        assert_eq!(&b.as_slice()[..kept_len], &expected[..]);
+
+        b.retain(|_| false);
+        assert!(b.is_empty());
+        assert_eq!(b.start, 0, "an emptied buffer must normalize start");
     }
 
     #[test]
