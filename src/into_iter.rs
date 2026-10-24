@@ -13,7 +13,8 @@ use crate::RingBuf;
 ///
 /// The iterator owns the buffer, so the mirrored mapping stays alive exactly
 /// as long as the iterator and is unmapped when it is dropped. Iteration
-/// itself never allocates.
+/// itself never allocates. It is `Send` when `T: Send` and `Sync` when
+/// `T: Sync`, inheriting the buffer's conditional bounds.
 pub struct IntoIter<T> {
     buf: RingBuf<T>,
 }
@@ -70,6 +71,27 @@ impl<T> IntoIterator for RingBuf<T> {
 
     fn into_iter(self) -> IntoIter<T> {
         IntoIter::new(self)
+    }
+}
+
+/// Borrows the buffer and yields shared references to its readable elements.
+impl<'a, T> IntoIterator for &'a RingBuf<T> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Mutably borrows the buffer and yields mutable references to its readable
+/// elements.
+impl<'a, T> IntoIterator for &'a mut RingBuf<T> {
+    type Item = &'a mut T;
+    type IntoIter = core::slice::IterMut<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
     }
 }
 

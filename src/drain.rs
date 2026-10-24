@@ -123,6 +123,22 @@ impl<T> ExactSizeIterator for Drain<'_, T> {
 
 impl<T> FusedIterator for Drain<'_, T> {}
 
+// SAFETY: the only field that suppresses the auto traits is `ptr`, a raw
+// pointer into the mirrored mapping of the `RingBuf<T>` that `_buf` exclusively
+// borrows for `'a`. Moving the `Drain` to another thread moves that exclusive
+// borrow with it, so the detached elements stay reachable by exactly one
+// thread; `T: Send` makes yielding or dropping them across threads sound,
+// matching `RingBuf<T>`'s `Send` bound. Dropping the iterator still runs on one
+// thread and drops or leaks each unyielded element exactly once.
+unsafe impl<T: Send> Send for Drain<'_, T> {}
+
+// SAFETY: a shared reference to a `Drain` exposes no element access: every
+// iterator method, and `Drop`, requires `&mut self` or ownership. Another
+// thread can therefore only observe the borrow and the raw pointer, never the
+// elements themselves, so `T: Sync` is sufficient; the bounds match
+// `RingBuf<T>`'s and the pointer stays inside the exclusively borrowed ring.
+unsafe impl<T: Sync> Sync for Drain<'_, T> {}
+
 impl<T> Drop for Drain<'_, T> {
     fn drop(&mut self) {
         if self.front == self.back || !needs_drop::<T>() {

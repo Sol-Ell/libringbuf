@@ -1,6 +1,8 @@
 //! Mirrored ring buffer storage, spans, and capacity management.
 
+use core::fmt;
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, needs_drop, size_of};
+use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::ptr::NonNull;
 use core::slice;
@@ -49,7 +51,6 @@ impl<T> RingBuf<T> {
     ///
     /// For a zero-sized `T` the capacity is `usize::MAX`, but no memory is
     /// mapped.
-    #[allow(clippy::new_without_default)] // `Default` arrives with the trait task
     pub fn new() -> Self {
         Self {
             mapping: Mapping::empty(),
@@ -2059,6 +2060,127 @@ impl<T> Drop for RingBuf<T> {
         }
     }
 }
+
+impl<T> Default for RingBuf<T> {
+    /// Creates an empty buffer with no allocation, same as [`RingBuf::new`].
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone> Clone for RingBuf<T> {
+    /// Clones the readable elements into a new buffer in logical order.
+    ///
+    /// The clone has capacity for at least [`len`](RingBuf::len) elements; it
+    /// does not preserve spare capacity beyond what that allocation rounds to.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the allocation for the new buffer fails, or if a call to
+    /// `T::clone` panics. If `T::clone` panics, the clones made before it are
+    /// dropped with the partially built buffer and the source is unchanged.
+    fn clone(&self) -> Self {
+        let mut out = Self::with_capacity(self.len());
+        for item in self.iter() {
+            out.push_back(item.clone());
+        }
+        out
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for RingBuf<T> {
+    /// Formats the readable elements as a list in logical order.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<T: PartialEq> PartialEq for RingBuf<T> {
+    /// Compares the readable elements in logical order, ignoring capacity.
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Eq> Eq for RingBuf<T> {}
+
+impl<T> Deref for RingBuf<T> {
+    type Target = [T];
+
+    /// Returns all readable elements as one contiguous slice.
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> DerefMut for RingBuf<T> {
+    /// Returns all readable elements as one contiguous mutable slice.
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T> Extend<T> for RingBuf<T> {
+    /// Appends every element yielded by `iter` to the back of the buffer.
+    ///
+    /// The lower size hint is reserved up front; the buffer grows as needed
+    /// while the iterator is consumed.
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        self.reserve(lower);
+        for item in iter {
+            self.push_back(item);
+        }
+    }
+}
+
+impl<'a, T: Copy> Extend<&'a T> for RingBuf<T> {
+    /// Copies every element referenced by `iter` to the back of the buffer.
+    ///
+    /// The lower size hint is reserved up front; the buffer grows as needed
+    /// while the iterator is consumed.
+    fn extend<I: IntoIterator<Item = &'a T>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        self.reserve(lower);
+        for item in iter {
+            self.push_back(*item);
+        }
+    }
+}
+
+impl<T> FromIterator<T> for RingBuf<T> {
+    /// Collects the elements of `iter` into a buffer in logical order.
+    ///
+    /// Capacity for the lower size hint is allocated up front; the buffer grows
+    /// as needed while the iterator is consumed.
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut out = Self::with_capacity(lower);
+        out.extend(iter);
+        out
+    }
+}
+
+// SAFETY: `RingBuf<T>` owns its mirrored mapping and is the exclusive owner of
+// the initialized `T` elements in it. Moving the buffer to another thread moves
+// that ownership with it, and no other thread can reach the elements while the
+// buffer is moved: shared access requires `&RingBuf<T>` and mutation requires
+// `&mut RingBuf<T>`, both of which are excluded by the move. `T: Send` makes it
+// sound to transfer the owned elements across threads. The mapping handle holds
+// no thread-local state (the debug pid is an integer checked against the
+// process, not the thread).
+unsafe impl<T: Send> Send for RingBuf<T> {}
+
+// SAFETY: a shared reference to a `RingBuf<T>` only exposes shared access to
+// the readable elements (`as_slice`, `iter`, `get`, `front`/`back`, and the
+// `Deref` target) and to read-only metadata; every mutating method requires
+// `&mut self`. Another thread can therefore only observe the elements through
+// `&T`, so `T: Sync` makes sharing the buffer across threads sound. The buffer
+// has no interior mutability and holds no thread-local state.
+unsafe impl<T: Sync> Sync for RingBuf<T> {}
 
 #[cfg(test)]
 mod tests {

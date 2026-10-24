@@ -364,7 +364,9 @@ unsafe impl<T: Sync> Sync for RingBuf<T>;
 `FusedIterator`, and `Drop`. It is deliberately **not** `#[must_use]`:
 dropping the iterator is the meaningful operation that removes the range and
 drops the unyielded elements, so `buf.drain(..n);` is a valid way to discard a
-prefix without a warning (matching `VecDeque::Drain`).
+prefix without a warning (matching `VecDeque::Drain`). It is `Send` when
+`T: Send` and `Sync` when `T: Sync`; the only non-auto field is a raw pointer
+into the ring it exclusively borrows, so the bounds match `RingBuf<T>`'s.
 
 Optional integrations:
 

@@ -1415,7 +1415,7 @@ git commit -m "feat: add map with in-place reuse and allocation fallback"
 
 **Interfaces:**
 - Consumes: Tasks 1–5.
-- Produces: `Default`, `Clone`, `Debug`, `PartialEq`, `Eq`, `Deref`, `DerefMut`, `Extend<T>`, `Extend<&T>` for `T: Copy`, `FromIterator<T>`, `IntoIterator` for owned/`&`/`&mut`, conditional `Send`/`Sync`.
+- Produces: `Default`, `Clone`, `Debug`, `PartialEq`, `Eq`, `Deref`, `DerefMut`, `Extend<T>`, `Extend<&T>` for `T: Copy`, `FromIterator<T>`, `IntoIterator` for owned/`&`/`&mut`, conditional `Send`/`Sync` for `RingBuf<T>`, `IntoIter<T>` (inherited), and `Drain<'a, T>`.
 
 - [ ] **Step 1: Write failing trait tests**
 
@@ -1486,6 +1486,8 @@ fn send_sync_bounds() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<RingBuf<u8>>();
     assert_send_sync::<RingBuf<Item>>();
+    assert_send_sync::<libringbuf::IntoIter<u8>>();
+    assert_send_sync::<libringbuf::Drain<'static, u8>>();
 }
 ```
 
@@ -1508,8 +1510,9 @@ Expected: missing impls.
 - `Deref`/`DerefMut` to `[T]`.
 - `Extend<T>`: reserve lower bound, push; `Extend<&T> where T: Copy`; `FromIterator<T>`.
 - `IntoIterator` for `RingBuf<T>`, `&RingBuf<T>`, `&mut RingBuf<T>`.
-- `unsafe impl<T: Send> Send`, `unsafe impl<T: Sync> Sync` with SAFETY comments citing mapping ownership and `&mut` mutation.
-- `IntoIter<T>`: keep `Iterator`, `DoubleEndedIterator`, `ExactSizeIterator`, `FusedIterator`.
+- `unsafe impl<T: Send> Send`, `unsafe impl<T: Sync> Sync` for `RingBuf<T>`, with SAFETY comments citing mapping ownership and `&mut` mutation.
+- `unsafe impl<T: Send> Send for Drain<'_, T>` and `unsafe impl<T: Sync> Sync for Drain<'_, T>`, with SAFETY comments: the raw pointer is into the ring `Drain` exclusively borrows, and the bounds match `RingBuf<T>`.
+- `IntoIter<T>`: keep `Iterator`, `DoubleEndedIterator`, `ExactSizeIterator`, `FusedIterator`; it inherits `Send`/`Sync` from `RingBuf<T>`.
 
 - [ ] **Step 4: Run the task tests**
 
