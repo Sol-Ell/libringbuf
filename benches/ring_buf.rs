@@ -1,27 +1,27 @@
 //! Criterion benchmarks for the ring buffer's read path.
 //!
 //! The benchmarks use only the public API and [`std::hint::black_box`]. Every
-//! capacity is derived from [`ByteRingBuf::capacity_granularity`], so the same
-//! binary measures the natural allocation unit on Unix (typically 4 KiB
+//! capacity is derived from [`RingBuf::<u8>::capacity_granularity`], so the
+//! same binary measures the natural allocation unit on Unix (typically 4 KiB
 //! pages) and Windows (64 KiB allocation granularity).
 //!
 //! The `*_comparison` groups measure the same workloads against
 //! `VecDeque<u8>`, `BytesMut`, and (for the wrapped-scan case) a copy-to-front
-//! `Vec<u8>` policy, as required by the performance section of the design.
+//! `Vec<u8>` policy, as required by the performance section of the design. The
+//! `generic_struct` group repeats the push/pop and contiguous-slice workloads
+//! with a 24-byte payload against `VecDeque<Item>`.
 //!
 //! Run the full suite with `cargo bench`, or one quick pass with
 //! `cargo bench --bench ring_buf -- --quick`.
 
 use std::collections::VecDeque;
 use std::hint::black_box;
+use std::mem::size_of;
 
 use bytes::Buf;
 use bytes::BytesMut;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use libringbuf::RingBuf;
-
-/// The benchmarks exercise the byte specialization of the generic buffer.
-type ByteRingBuf = RingBuf<u8>;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -44,7 +44,40 @@ fn checksum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |acc, &byte| acc.wrapping_add(byte))
 }
 
-/// Chunk sizes shared by the ByteRingBuf-only and comparative fill/drain groups.
+/// A 24-byte payload that exercises the generic (non-`u8`) element path.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Item([u8; 24]);
+
+impl Item {
+    /// Builds an item whose bytes vary with `seed`.
+    fn new(seed: usize) -> Self {
+        let mut bytes = [0u8; 24];
+        for (offset, byte) in bytes.iter_mut().enumerate() {
+            *byte = seed.wrapping_add(offset).wrapping_rem(251) as u8;
+        }
+        Self(bytes)
+    }
+
+    /// A checksum over every payload byte.
+    fn checksum(self) -> u8 {
+        checksum(&self.0)
+    }
+}
+
+/// A repeatable sequence of 24-byte items.
+fn item_pattern(len: usize) -> Vec<Item> {
+    (0..len).map(Item::new).collect()
+}
+
+/// A checksum over one or more spans of items.
+fn items_checksum(items: &[Item]) -> u8 {
+    items
+        .iter()
+        .fold(0u8, |acc, item| acc.wrapping_add(item.checksum()))
+}
+
+/// Chunk sizes shared by the byte-only and comparative fill/drain groups.
 fn chunk_sizes(gran: usize, cap: usize) -> Vec<usize> {
     // Include the platform allocation unit as a chunk size; dedup keeps the
     // benchmark ids unique when it equals the buffer size.
@@ -56,7 +89,7 @@ fn chunk_sizes(gran: usize, cap: usize) -> Vec<usize> {
 }
 
 /// Fills a `RingBuf<u8>` to `cap` in chunks, then drains it in chunks.
-fn fill_drain_ring(buf: &mut ByteRingBuf, cap: usize, chunk: usize, src: &[u8]) -> u8 {
+fn fill_drain_ring(buf: &mut RingBuf<u8>, cap: usize, chunk: usize, src: &[u8]) -> u8 {
     // Fill: write chunk-sized pieces through `spare_capacity_mut` and publish
     // each one with `set_len`.
     while buf.len() < cap {
@@ -120,13 +153,13 @@ fn fill_drain_bytes_mut(buf: &mut BytesMut, cap: usize, chunk: usize, src: &[u8]
     black_box(sum)
 }
 
-/// Writes and reads a 64 KiB buffer in chunks (ByteRingBuf-only baseline).
+/// Writes and reads a 64 KiB buffer in chunks (byte-only baseline).
 fn fill_drain(c: &mut Criterion) {
-    let gran = ByteRingBuf::capacity_granularity();
+    let gran = RingBuf::<u8>::capacity_granularity();
     let cap = round_up(BUFFER, gran);
     let src = pattern(cap);
 
-    let mut buf = ByteRingBuf::with_capacity(cap);
+    let mut buf = RingBuf::<u8>::with_capacity(cap);
     assert_eq!(buf.capacity(), cap);
 
     let mut group = c.benchmark_group("fill_drain");
@@ -145,7 +178,7 @@ fn fill_drain(c: &mut Criterion) {
 
 /// Compares chunked fill/drain against `VecDeque<u8>` and `BytesMut`.
 fn fill_drain_comparison(c: &mut Criterion) {
-    let gran = ByteRingBuf::capacity_granularity();
+    let gran = RingBuf::<u8>::capacity_granularity();
     let cap = round_up(BUFFER, gran);
     let src = pattern(cap);
 
@@ -154,7 +187,7 @@ fn fill_drain_comparison(c: &mut Criterion) {
     for chunk in chunk_sizes(gran, cap) {
         group.bench_with_input(BenchmarkId::new("ring_buf", chunk), &chunk, |b, &chunk| {
             b.iter_batched_ref(
-                || ByteRingBuf::with_capacity(cap),
+                || RingBuf::<u8>::with_capacity(cap),
                 |buf| fill_drain_ring(buf, cap, chunk, &src),
                 BatchSize::PerIteration,
             );
@@ -178,7 +211,7 @@ fn fill_drain_comparison(c: &mut Criterion) {
 }
 
 /// Consumes half of a 64 KiB buffer, refills it, and scans the wrapped span.
-fn wrapped_scan_ring(buf: &mut ByteRingBuf, src: &[u8], prefix: usize) -> u8 {
+fn wrapped_scan_ring(buf: &mut RingBuf<u8>, src: &[u8], prefix: usize) -> u8 {
     buf.advance(prefix);
     buf.extend_from_slice(&src[..prefix]);
     checksum(black_box(buf.as_slice()))
@@ -206,12 +239,12 @@ fn wrapped_scan_copy_to_front(vec: &mut Vec<u8>, src: &[u8], prefix: usize) -> u
 /// This is the HTTP case: after a request wraps the end of the buffer,
 /// `as_slice` still exposes every pending byte as one contiguous slice.
 fn wrapped_scan(c: &mut Criterion) {
-    let gran = ByteRingBuf::capacity_granularity();
+    let gran = RingBuf::<u8>::capacity_granularity();
     let cap = round_up(BUFFER, gran);
     let src = pattern(cap);
     let prefix = cap / 2;
 
-    let mut buf = ByteRingBuf::with_capacity(cap);
+    let mut buf = RingBuf::<u8>::with_capacity(cap);
     buf.extend_from_slice(&src);
     buf.advance(prefix);
     assert_eq!(buf.len(), cap - prefix);
@@ -234,12 +267,12 @@ fn wrapped_scan(c: &mut Criterion) {
 
 /// Compares the wrapped-scan workload against `VecDeque` and copy-to-front.
 fn wrapped_scan_comparison(c: &mut Criterion) {
-    let gran = ByteRingBuf::capacity_granularity();
+    let gran = RingBuf::<u8>::capacity_granularity();
     let cap = round_up(BUFFER, gran);
     let src = pattern(cap);
     let prefix = cap / 2;
 
-    let mut ring = ByteRingBuf::with_capacity(cap);
+    let mut ring = RingBuf::<u8>::with_capacity(cap);
     ring.extend_from_slice(&src);
     let mut queue = VecDeque::with_capacity(cap);
     queue.extend(src.iter().copied());
@@ -262,8 +295,8 @@ fn wrapped_scan_comparison(c: &mut Criterion) {
     group.finish();
 }
 
-/// Pushes `cap` bytes and pops them one at a time on a `ByteRingBuf`.
-fn push_pop_ring(buf: &mut ByteRingBuf, cap: usize) -> u8 {
+/// Pushes `cap` bytes and pops them one at a time on a `RingBuf<u8>`.
+fn push_pop_ring(buf: &mut RingBuf<u8>, cap: usize) -> u8 {
     for i in 0..cap {
         buf.push_back(black_box(i as u8));
     }
@@ -290,9 +323,9 @@ fn push_pop_vec_deque(queue: &mut VecDeque<u8>, cap: usize) -> u8 {
 
 /// Pushes and pops one byte at a time, without triggering growth.
 fn push_pop(c: &mut Criterion) {
-    let gran = ByteRingBuf::capacity_granularity();
+    let gran = RingBuf::<u8>::capacity_granularity();
     let cap = round_up(BUFFER, gran);
-    let mut buf = ByteRingBuf::with_capacity(cap);
+    let mut buf = RingBuf::<u8>::with_capacity(cap);
 
     let mut group = c.benchmark_group("push_pop");
     group.throughput(Throughput::Elements((2 * cap) as u64));
@@ -314,9 +347,9 @@ fn push_pop(c: &mut Criterion) {
 
 /// Compares per-byte push/pop against `VecDeque<u8>`.
 fn push_pop_comparison(c: &mut Criterion) {
-    let gran = ByteRingBuf::capacity_granularity();
+    let gran = RingBuf::<u8>::capacity_granularity();
     let cap = round_up(BUFFER, gran);
-    let mut ring = ByteRingBuf::with_capacity(cap);
+    let mut ring = RingBuf::<u8>::with_capacity(cap);
     let mut queue = VecDeque::with_capacity(cap);
 
     let mut group = c.benchmark_group("push_pop_comparison");
@@ -336,13 +369,110 @@ fn push_pop_comparison(c: &mut Criterion) {
     group.finish();
 }
 
+/// Pushes `items` and pops them one at a time on a `RingBuf<Item>`.
+fn push_pop_struct_ring(buf: &mut RingBuf<Item>, items: &[Item]) -> u8 {
+    for &item in items {
+        buf.push_back(black_box(item));
+    }
+    let mut sum = 0u8;
+    for _ in 0..items.len() {
+        let item = buf.pop_front().expect("buffer holds every item");
+        sum = sum.wrapping_add(black_box(item).checksum());
+    }
+    black_box(sum)
+}
+
+/// Pushes `items` and pops them one at a time on a `VecDeque<Item>`.
+fn push_pop_struct_vec_deque(queue: &mut VecDeque<Item>, items: &[Item]) -> u8 {
+    for &item in items {
+        queue.push_back(black_box(item));
+    }
+    let mut sum = 0u8;
+    for _ in 0..items.len() {
+        let item = queue.pop_front().expect("queue holds every item");
+        sum = sum.wrapping_add(black_box(item).checksum());
+    }
+    black_box(sum)
+}
+
+/// Checksums a wrapped `RingBuf<Item>` through one contiguous `as_slice` span.
+fn as_slice_checksum_ring(buf: &RingBuf<Item>) -> u8 {
+    items_checksum(black_box(buf.as_slice()))
+}
+
+/// Checksums a wrapped `VecDeque<Item>` through its two `as_slices` spans.
+fn as_slice_checksum_vec_deque(queue: &VecDeque<Item>) -> u8 {
+    let (front, back) = black_box(queue.as_slices());
+    items_checksum(front).wrapping_add(items_checksum(back))
+}
+
+/// Compares the 24-byte generic element path against `VecDeque<Item>`.
+///
+/// The push/pop workload runs on an empty buffer of the same element capacity
+/// as the queue. The scan workload fills both containers and then wraps them,
+/// so the ring's `as_slice` still returns every pending item as one span while
+/// the queue has to visit `as_slices`.
+fn generic_struct(c: &mut Criterion) {
+    let gran = RingBuf::<Item>::capacity_granularity();
+    // Aim at the same byte footprint as the byte groups; the element capacity
+    // rounds up to the 24-byte/page stride.
+    let requested = round_up(BUFFER, gran) / size_of::<Item>();
+    let mut scan_ring = RingBuf::<Item>::with_capacity(requested);
+    let cap = scan_ring.capacity();
+    let items = item_pattern(cap);
+    let prefix = cap / 2;
+
+    let mut push_pop_buf = RingBuf::<Item>::with_capacity(cap);
+    let mut push_pop_queue = VecDeque::with_capacity(cap);
+
+    // Wrap both containers at the same element capacity.
+    scan_ring.extend_from_slice(&items);
+    scan_ring.drain(..prefix).for_each(drop);
+    scan_ring.extend_from_slice(&items[..prefix]);
+    assert_eq!(scan_ring.len(), cap);
+    let mut scan_queue = VecDeque::with_capacity(cap);
+    scan_queue.extend(items.iter().copied());
+    scan_queue.drain(..prefix).for_each(drop);
+    scan_queue.extend(items[..prefix].iter().copied());
+    assert_eq!(scan_queue.len(), cap);
+
+    let mut group = c.benchmark_group("generic_struct");
+    group.throughput(Throughput::Elements((2 * cap) as u64));
+    group.bench_function(
+        BenchmarkId::new("per_item_push_back_pop_front", "ring_buf"),
+        |b| {
+            b.iter(|| push_pop_struct_ring(&mut push_pop_buf, &items));
+        },
+    );
+    group.bench_function(
+        BenchmarkId::new("per_item_push_back_pop_front", "vec_deque"),
+        |b| {
+            b.iter(|| push_pop_struct_vec_deque(&mut push_pop_queue, &items));
+        },
+    );
+    group.throughput(Throughput::Bytes((cap * size_of::<Item>()) as u64));
+    group.bench_function(
+        BenchmarkId::new("as_slice_checksum_full", "ring_buf"),
+        |b| {
+            b.iter(|| as_slice_checksum_ring(&scan_ring));
+        },
+    );
+    group.bench_function(
+        BenchmarkId::new("as_slice_checksum_full", "vec_deque"),
+        |b| {
+            b.iter(|| as_slice_checksum_vec_deque(&scan_queue));
+        },
+    );
+    group.finish();
+}
+
 /// Grows a full one-page buffer to 1 MiB with `reserve`.
 ///
 /// The buffer starts full so every growth step copies the readable bytes, as
 /// it does in the normal append path. The one-page allocation is set up
 /// outside the timed routine.
 fn growth(c: &mut Criterion) {
-    let gran = ByteRingBuf::capacity_granularity();
+    let gran = RingBuf::<u8>::capacity_granularity();
     let target = round_up(MIB, gran);
     let src = pattern(gran);
 
@@ -350,7 +480,7 @@ fn growth(c: &mut Criterion) {
     group.bench_function("one_page_to_1_mib", |b| {
         b.iter_batched(
             || {
-                let mut buf = ByteRingBuf::with_capacity(gran);
+                let mut buf = RingBuf::<u8>::with_capacity(gran);
                 assert_eq!(buf.capacity(), gran);
                 buf.extend_from_slice(&src);
                 buf
@@ -376,7 +506,7 @@ fn growth(c: &mut Criterion) {
 
 /// Compares reserve-doubling growth against `VecDeque` and `Vec` growth.
 fn growth_comparison(c: &mut Criterion) {
-    let gran = ByteRingBuf::capacity_granularity();
+    let gran = RingBuf::<u8>::capacity_granularity();
     let target = round_up(MIB, gran);
     let src = pattern(gran);
 
@@ -385,7 +515,7 @@ fn growth_comparison(c: &mut Criterion) {
     group.bench_function(BenchmarkId::new("one_page_to_1_mib", "ring_buf"), |b| {
         b.iter_batched_ref(
             || {
-                let mut buf = ByteRingBuf::with_capacity(gran);
+                let mut buf = RingBuf::<u8>::with_capacity(gran);
                 buf.extend_from_slice(&src);
                 buf
             },
@@ -447,6 +577,7 @@ criterion_group!(
     wrapped_scan_comparison,
     push_pop,
     push_pop_comparison,
+    generic_struct,
     growth,
     growth_comparison,
 );
