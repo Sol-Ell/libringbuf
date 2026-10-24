@@ -244,6 +244,77 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
+    /// Returns a reference to the front element, or `None` if the buffer is
+    /// empty.
+    #[inline]
+    pub fn front(&self) -> Option<&T> {
+        self.get(0)
+    }
+
+    /// Returns a reference to the back element, or `None` if the buffer is
+    /// empty.
+    #[inline]
+    pub fn back(&self) -> Option<&T> {
+        let index = self.len.checked_sub(1)?;
+        self.get(index)
+    }
+
+    /// Returns a mutable reference to the front element, or `None` if the
+    /// buffer is empty.
+    #[inline]
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.get_mut(0)
+    }
+
+    /// Returns a mutable reference to the back element, or `None` if the buffer
+    /// is empty.
+    #[inline]
+    pub fn back_mut(&mut self) -> Option<&mut T> {
+        let index = self.len.checked_sub(1)?;
+        self.get_mut(index)
+    }
+
+    /// Returns a reference to the element at logical position `index`, or
+    /// `None` if `index >= len()`.
+    ///
+    /// Position zero is the front element; positions increase towards the back.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.assert_process();
+        let physical = self.get_index(index)?;
+        // SAFETY: `get_index` returned a physical index inside the live
+        // mirrored mapping whose slot is initialized (it lies in `0..len`).
+        // `&self` makes the shared reference valid for the borrow, and the
+        // element cannot be aliased by `spare_capacity_mut` through a
+        // simultaneous `&mut self`.
+        unsafe { Some(&*self.mapping.as_ptr().add(physical)) }
+    }
+
+    /// Returns a mutable reference to the element at logical position `index`,
+    /// or `None` if `index >= len()`.
+    #[inline]
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        self.assert_process();
+        let physical = self.get_index(index)?;
+        // SAFETY: as in `get`, the slot is initialized and inside the live
+        // mapping. `&mut self` makes the returned reference the only live
+        // reference to that element.
+        unsafe { Some(&mut *self.mapping.as_ptr().add(physical)) }
+    }
+
+    /// Returns an iterator over the readable elements in logical order.
+    #[inline]
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    /// Returns an iterator yielding mutable references to the readable
+    /// elements in logical order.
+    #[inline]
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {
+        self.as_mut_slice().iter_mut()
+    }
+
     /// Appends `value` to the back of the buffer, growing if it is full.
     ///
     /// # Panics
@@ -276,6 +347,126 @@ impl<T> RingBuf<T> {
         self.write_front(value);
         #[cfg(debug_assertions)]
         self.debug_assert_invariants();
+    }
+
+    /// Appends `value` to the back of the buffer, growing if it is full, and
+    /// returns a mutable reference to the stored element.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing fails (see [`push_back`](Self::push_back)).
+    pub fn push_back_mut(&mut self, value: T) -> &mut T {
+        self.assert_process();
+        if self.is_full() {
+            self.reserve(1);
+        }
+        let index = self.write_back(value);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        // SAFETY: `write_back` initialized the element at `index` and returned
+        // a physical position inside the live mapping. `&mut self` makes the
+        // returned reference the only one to that element.
+        unsafe { &mut *self.mapping.as_ptr().add(index) }
+    }
+
+    /// Prepends `value` to the front of the buffer, growing if it is full, and
+    /// returns a mutable reference to the stored element.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing fails (see [`push_front`](Self::push_front)).
+    pub fn push_front_mut(&mut self, value: T) -> &mut T {
+        self.assert_process();
+        if self.is_full() {
+            self.reserve(1);
+        }
+        let index = self.write_front(value);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        // SAFETY: `write_front` initialized the element at `index` and returned
+        // a physical position inside the live mapping. `&mut self` makes the
+        // returned reference the only one to that element.
+        unsafe { &mut *self.mapping.as_ptr().add(index) }
+    }
+
+    /// Appends `value` to the back of the buffer, growing if it is full.
+    ///
+    /// Returns a mutable reference to the stored element. If growing fails, the
+    /// buffer is left unchanged and `value` is returned as the error.
+    pub fn try_push_back(&mut self, value: T) -> Result<&mut T, T> {
+        self.assert_process();
+        if self.is_full() && self.try_reserve(1).is_err() {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
+            return Err(value);
+        }
+        let index = self.write_back(value);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        // SAFETY: `write_back` initialized the element at `index` and returned
+        // a physical position inside the live mapping. `&mut self` makes the
+        // returned reference the only one to that element.
+        Ok(unsafe { &mut *self.mapping.as_ptr().add(index) })
+    }
+
+    /// Prepends `value` to the front of the buffer, growing if it is full.
+    ///
+    /// Returns a mutable reference to the stored element. If growing fails, the
+    /// buffer is left unchanged and `value` is returned as the error.
+    pub fn try_push_front(&mut self, value: T) -> Result<&mut T, T> {
+        self.assert_process();
+        if self.is_full() && self.try_reserve(1).is_err() {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
+            return Err(value);
+        }
+        let index = self.write_front(value);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        // SAFETY: `write_front` initialized the element at `index` and returned
+        // a physical position inside the live mapping. `&mut self` makes the
+        // returned reference the only one to that element.
+        Ok(unsafe { &mut *self.mapping.as_ptr().add(index) })
+    }
+
+    /// Appends `value` to the back without ever allocating.
+    ///
+    /// Returns a mutable reference to the stored element, or `value` unchanged
+    /// (and the buffer unchanged) if the buffer is full.
+    pub fn try_push_back_within_capacity(&mut self, value: T) -> Result<&mut T, T> {
+        self.assert_process();
+        if self.is_full() {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
+            return Err(value);
+        }
+        let index = self.write_back(value);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        // SAFETY: `write_back` initialized the element at `index` and returned
+        // a physical position inside the live mapping. `&mut self` makes the
+        // returned reference the only one to that element.
+        Ok(unsafe { &mut *self.mapping.as_ptr().add(index) })
+    }
+
+    /// Prepends `value` to the front without ever allocating.
+    ///
+    /// Returns a mutable reference to the stored element, or `value` unchanged
+    /// (and the buffer unchanged) if the buffer is full.
+    pub fn try_push_front_within_capacity(&mut self, value: T) -> Result<&mut T, T> {
+        self.assert_process();
+        if self.is_full() {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
+            return Err(value);
+        }
+        let index = self.write_front(value);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        // SAFETY: `write_front` initialized the element at `index` and returned
+        // a physical position inside the live mapping. `&mut self` makes the
+        // returned reference the only one to that element.
+        Ok(unsafe { &mut *self.mapping.as_ptr().add(index) })
     }
 
     /// Removes and returns the front element, or `None` if the buffer is
@@ -432,6 +623,355 @@ impl<T> RingBuf<T> {
         }
         #[cfg(debug_assertions)]
         self.debug_assert_invariants();
+    }
+
+    /// Resizes the buffer to `new_len` elements.
+    ///
+    /// If `new_len` is greater than [`len`](Self::len), the buffer is extended
+    /// with clones of `value`: like `VecDeque::resize`, every new slot except the
+    /// last receives a clone, and the owned `value` fills the last one. The
+    /// mapping grows if needed. If `new_len` is smaller, the excess tail is
+    /// shortened and dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if
+    /// `T::clone` panics. If a clone panics, the elements appended before it
+    /// stay in the buffer.
+    pub fn resize(&mut self, new_len: usize, value: T)
+    where
+        T: Clone,
+    {
+        self.assert_process();
+        if new_len > self.len {
+            let additional = new_len - self.len;
+            self.reserve(additional);
+            // Match `VecDeque`: clones fill every new slot but the last, which
+            // takes `value` itself, so only `additional - 1` clones are made.
+            for _ in 1..additional {
+                self.push_back(value.clone());
+            }
+            self.push_back(value);
+        } else {
+            self.truncate(new_len);
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+    }
+
+    /// Resizes the buffer to `new_len` elements, calling `f` once per new
+    /// element.
+    ///
+    /// If `new_len` is greater than [`len`](Self::len), the buffer grows and
+    /// each new slot is filled with a value produced by `f`. If `new_len` is
+    /// smaller, the excess tail is shortened and dropped; `f` is not called.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if `f`
+    /// panics. If `f` panics, the elements produced before it stay in the
+    /// buffer.
+    pub fn resize_with<F>(&mut self, new_len: usize, mut f: F)
+    where
+        F: FnMut() -> T,
+    {
+        self.assert_process();
+        if new_len > self.len {
+            self.reserve(new_len - self.len);
+            while self.len < new_len {
+                self.push_back(f());
+            }
+        } else {
+            self.truncate(new_len);
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+    }
+
+    /// Splits the buffer in two at `at`, returning the tail `at..len`.
+    ///
+    /// `self` keeps the elements `0..at`; the returned buffer holds `at..len`
+    /// in the same order and has capacity for at least that many elements. The
+    /// tail is moved bitwise, so no element is cloned or dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `at > len`, or if allocating the new buffer fails (see
+    /// [`with_capacity`](Self::with_capacity)). The allocation happens before
+    /// any element is moved, so a failed allocation leaves the buffer unchanged.
+    pub fn split_off(&mut self, at: usize) -> Self {
+        self.assert_process();
+        assert!(
+            at <= self.len,
+            "cannot split off at {at} from a buffer of length {}",
+            self.len
+        );
+        let tail_len = self.len - at;
+        let mut tail = Self::with_capacity(tail_len);
+        if tail_len != 0 && Self::SIZE != 0 {
+            let physical = self.start + at;
+            // SAFETY: `at <= len` and `start < cap` put the source span
+            // `physical .. physical + tail_len` (which is the logical tail
+            // `at..len`) inside the live mirrored mapping, where every element
+            // is initialized. `tail` owns a distinct reservation with capacity
+            // at least `tail_len`, and its base starts a writable span of
+            // `tail_len` elements. The reservations cannot overlap, so
+            // `copy_nonoverlapping` is correct; ownership moves bitwise and no
+            // destructor runs. The `Self::SIZE == 0` branch above avoids any
+            // pointer arithmetic for zero-sized types.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    self.mapping.as_ptr().add(physical),
+                    tail.mapping.as_ptr(),
+                    tail_len,
+                );
+            }
+        }
+        self.len = at;
+        if at == 0 {
+            self.start = 0;
+        }
+        tail.len = tail_len;
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        #[cfg(debug_assertions)]
+        tail.debug_assert_invariants();
+        tail
+    }
+
+    /// Moves every element of `other` to the back of this buffer.
+    ///
+    /// The elements are moved bitwise, without cloning or dropping. `other`
+    /// keeps its capacity and becomes empty. This buffer is grown first if it
+    /// does not have room for the appended elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if the
+    /// combined length overflows `usize` for a zero-sized `T`. A failed
+    /// reservation leaves both buffers unchanged.
+    pub fn append(&mut self, other: &mut Self) {
+        self.assert_process();
+        other.assert_process();
+        let count = other.len;
+        if count == 0 {
+            #[cfg(debug_assertions)]
+            {
+                self.debug_assert_invariants();
+                other.debug_assert_invariants();
+            }
+            return;
+        }
+        self.reserve(count);
+        if Self::SIZE == 0 {
+            self.len = self
+                .len
+                .checked_add(count)
+                .expect("capacity overflow while appending");
+        } else {
+            let physical = self.write_index();
+            // SAFETY: `reserve` above guarantees capacity for `count` more
+            // elements, so `physical .. physical + count` lies inside the live
+            // mirrored mapping (the spare region). The source span owned by
+            // `other` is the same number of initialized elements inside
+            // `other`'s distinct reservation. The two reservations cannot
+            // overlap, so `copy_nonoverlapping` is correct; ownership moves
+            // bitwise and no destructor runs. The `Self::SIZE == 0` branch
+            // above avoids any pointer arithmetic for zero-sized types.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    other.mapping.as_ptr().add(other.start),
+                    self.mapping.as_ptr().add(physical),
+                    count,
+                );
+            }
+            self.len += count;
+        }
+        other.len = 0;
+        other.start = 0;
+        #[cfg(debug_assertions)]
+        {
+            self.debug_assert_invariants();
+            other.debug_assert_invariants();
+        }
+    }
+
+    /// Inserts `value` at logical position `index`, shifting later elements
+    /// one place towards the back.
+    ///
+    /// An `index` equal to [`len`](Self::len) appends the value. The buffer is
+    /// grown first if it is full.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index > len`, or if growing fails (see
+    /// [`reserve`](Self::reserve)).
+    pub fn insert(&mut self, index: usize, value: T) {
+        self.assert_process();
+        assert!(
+            index <= self.len,
+            "insertion index (is {index}) should be <= len (is {})",
+            self.len
+        );
+        if self.is_full() {
+            self.reserve(1);
+        }
+        if Self::SIZE == 0 {
+            // Every logical position of a zero-sized buffer holds the same
+            // value, so an append is indistinguishable from an insertion.
+            self.push_back(value);
+            return;
+        }
+        let physical = self.start + index;
+        let count = self.len - index;
+        // SAFETY: `reserve` above guarantees a spare slot, so `start < cap`
+        // and `start + len + 1 <= 2 * cap`: the initialized source span
+        // `physical .. physical + count` and the destination span one element
+        // later both lie inside the live mirrored mapping. `ptr::copy` is used
+        // because the spans overlap; it behaves like `memmove`. The only
+        // destination slot that is not also a source slot is the spare write
+        // slot at logical `start + len`; when the span crosses the seam its
+        // physical index is `start + len - cap`, which is below `start` (the
+        // buffer is not full), so it cannot alias a source element that has
+        // not been read yet. Ownership moves bitwise and no destructor runs.
+        // Zero-sized types took the branch above.
+        unsafe {
+            let base = self.mapping.as_ptr();
+            ptr::copy(base.add(physical), base.add(physical + 1), count);
+        }
+        // SAFETY: after the shift, `physical` holds the element that used to
+        // be at `physical + 1`, or is the spare write slot when `index == len`.
+        // Either way it is not a live element any more, so `ptr::write`
+        // initializes it without dropping anything. The slot is inside the
+        // live mapping and properly aligned.
+        unsafe {
+            self.mapping.as_ptr().add(physical).write(value);
+        }
+        self.len += 1;
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+    }
+
+    /// Removes and returns the element at logical position `index`, shifting
+    /// later elements one place towards the front.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index >= len`.
+    pub fn remove(&mut self, index: usize) -> T {
+        self.assert_process();
+        assert!(
+            index < self.len,
+            "removal index (is {index}) should be < len (is {})",
+            self.len
+        );
+        if Self::SIZE == 0 {
+            // Every element of a zero-sized buffer is the same value, so
+            // removing any logical position matches popping an end.
+            return self
+                .pop_back()
+                .expect("len is non-zero after the bounds check");
+        }
+        let physical = self.start + index;
+        let count = self.len - index - 1;
+        // SAFETY: `physical` lies inside the initialized span `start .. start +
+        // len` of the live mirrored mapping, so it holds a live element.
+        // `ptr::read` moves that element out and leaves the slot spare without
+        // running its destructor.
+        let value = unsafe { self.mapping.as_ptr().add(physical).read() };
+        // SAFETY: the tail source span `physical + 1 .. physical + 1 + count`
+        // and its one-earlier destination span are both inside the initialized
+        // logical span, so `ptr::copy` may move them as overlapping regions
+        // (it behaves like `memmove`). The first source element was already
+        // moved out by `read`; the remaining elements are moved bitwise, so
+        // each live value still appears once and no destructor runs.
+        unsafe {
+            let base = self.mapping.as_ptr();
+            ptr::copy(base.add(physical + 1), base.add(physical), count);
+        }
+        self.len -= 1;
+        if self.len == 0 {
+            self.start = 0;
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        value
+    }
+
+    /// Removes and returns the element at logical position `index`, replacing
+    /// it with the front element.
+    ///
+    /// This is O(1) but does not preserve the order of the remaining elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index >= len`.
+    pub fn swap_remove_front(&mut self, index: usize) -> T {
+        self.assert_process();
+        assert!(
+            index < self.len,
+            "swap_remove_front index (is {index}) should be < len (is {})",
+            self.len
+        );
+        if Self::SIZE == 0 {
+            return self
+                .pop_front()
+                .expect("len is non-zero after the bounds check");
+        }
+        let front = self.start;
+        let target = self.get_index(index).expect("index is below len");
+        if target != front {
+            // SAFETY: `front` and `target` are physical indices of live,
+            // aligned elements inside the mapping. They are distinct logical
+            // positions within one period, so their slots cannot alias.
+            // `ptr::swap` swaps the two values without dropping either.
+            unsafe {
+                let base = self.mapping.as_ptr();
+                ptr::swap(base.add(front), base.add(target));
+            }
+        }
+        // The target element is now at the front, so popping the front removes
+        // and returns it without running its destructor.
+        self.pop_front()
+            .expect("len is non-zero after the bounds check")
+    }
+
+    /// Removes and returns the element at logical position `index`, replacing
+    /// it with the back element.
+    ///
+    /// This is O(1) but does not preserve the order of the remaining elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index >= len`.
+    pub fn swap_remove_back(&mut self, index: usize) -> T {
+        self.assert_process();
+        assert!(
+            index < self.len,
+            "swap_remove_back index (is {index}) should be < len (is {})",
+            self.len
+        );
+        if Self::SIZE == 0 {
+            return self
+                .pop_back()
+                .expect("len is non-zero after the bounds check");
+        }
+        let back = self.get_index(self.len - 1).expect("len is non-zero");
+        let target = self.get_index(index).expect("index is below len");
+        if target != back {
+            // SAFETY: `back` and `target` are physical indices of live,
+            // aligned elements inside the mapping. They are distinct logical
+            // positions within one period, so their slots cannot alias.
+            // `ptr::swap` swaps the two values without dropping either.
+            unsafe {
+                let base = self.mapping.as_ptr();
+                ptr::swap(base.add(target), base.add(back));
+            }
+        }
+        // The target element is now at the back, so popping the back removes
+        // and returns it without running its destructor.
+        self.pop_back()
+            .expect("len is non-zero after the bounds check")
     }
 
     /// Ensures capacity for at least `additional` more elements.
@@ -593,14 +1133,33 @@ impl<T> RingBuf<T> {
         if index >= cap { index - cap } else { index }
     }
 
+    /// Returns the physical index of the element at logical position `index`,
+    /// or `None` if `index >= len`.
+    ///
+    /// The result is in `0..capacity`; the caller may add it to the mapping
+    /// base without wrapping.
+    #[inline]
+    fn get_index(&self, index: usize) -> Option<usize> {
+        if index >= self.len {
+            return None;
+        }
+        let cap = self.mapping.len();
+        let physical = self.start + index;
+        Some(if physical >= cap {
+            physical - cap
+        } else {
+            physical
+        })
+    }
+
     /// Writes `value` at the back of the buffer, assuming it has spare
-    /// capacity, and returns a mutable reference to the stored element.
+    /// capacity, and returns the physical index where it was stored.
     ///
     /// # Panics
     ///
     /// Panics in debug builds if the buffer is full, and if a zero-sized buffer
     /// somehow reaches `len == usize::MAX`.
-    fn write_back(&mut self, value: T) -> &mut T {
+    fn write_back(&mut self, value: T) -> usize {
         debug_assert!(!self.is_full(), "write_back requires spare capacity");
         let index = self.write_index();
         self.len = self.len.checked_add(1).expect("capacity overflow");
@@ -612,19 +1171,17 @@ impl<T> RingBuf<T> {
         unsafe {
             self.mapping.as_ptr().add(index).write(value);
         }
-        // SAFETY: the write above initialized the slot, and `&mut self` makes
-        // this the only live reference to it.
-        unsafe { &mut *self.mapping.as_ptr().add(index) }
+        index
     }
 
     /// Writes `value` at the front of the buffer, assuming it has spare
-    /// capacity, and returns a mutable reference to the stored element.
+    /// capacity, and returns the physical index where it was stored.
     ///
     /// # Panics
     ///
     /// Panics in debug builds if the buffer is full, and if a zero-sized buffer
     /// somehow reaches `len == usize::MAX`.
-    fn write_front(&mut self, value: T) -> &mut T {
+    fn write_front(&mut self, value: T) -> usize {
         debug_assert!(!self.is_full(), "write_front requires spare capacity");
         if Self::SIZE != 0 {
             let cap = self.mapping.len();
@@ -646,9 +1203,7 @@ impl<T> RingBuf<T> {
         unsafe {
             self.mapping.as_ptr().add(index).write(value);
         }
-        // SAFETY: the write above initialized the slot, and `&mut self` makes
-        // this the only live reference to it.
-        unsafe { &mut *self.mapping.as_ptr().add(index) }
+        index
     }
 
     /// Drops `count` initialized elements starting at physical index

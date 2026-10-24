@@ -2,7 +2,11 @@
 //!
 //! `randomized_against_vecdeque` drives 20,000 deterministic PRNG operations
 //! against the same operation sequence on a `VecDeque<u8>` and checks the
-//! buffer's observable state after every step.
+//! buffer's observable state after every step. Besides the core push/pop and
+//! capacity operations it exercises the inspection and manipulation surface:
+//! `front`/`back`/`get`, the iterators, `resize`/`resize_with`, the fallible
+//! pushes, `split_off`/`append`, `insert`/`remove`, and the `swap_remove_*`
+//! pair.
 //!
 //! `every_reachable_start_len_boundary` walks the wrap boundary shapes
 //! (`len == 0`, `len == cap`, `start + len == cap`, `start + len > cap`) through
@@ -164,6 +168,42 @@ fn check_state(
     if let Some(mismatch) = first_content_mismatch(buf.as_slice(), model) {
         panic!("{}\n{mismatch}", context());
     }
+    if buf.front() != model.front() {
+        panic!(
+            "{}\nfront mismatch: buffer = {:?}, model = {:?}",
+            context(),
+            buf.front(),
+            model.front(),
+        );
+    }
+    if buf.back() != model.back() {
+        panic!(
+            "{}\nback mismatch: buffer = {:?}, model = {:?}",
+            context(),
+            buf.back(),
+            model.back(),
+        );
+    }
+    let probes = [
+        0,
+        buf.len() / 2,
+        buf.len().saturating_sub(1),
+        buf.len(),
+        buf.len() + 1,
+    ];
+    for index in probes {
+        if buf.get(index) != model.get(index) {
+            panic!(
+                "{}\nget({index}) mismatch: buffer = {:?}, model = {:?}",
+                context(),
+                buf.get(index),
+                model.get(index),
+            );
+        }
+    }
+    if !buf.iter().copied().eq(model.iter().copied()) {
+        panic!("{}\niter() contents differ from the model", context());
+    }
     if buf.capacity() != 0 && buf.capacity() % granularity != 0 {
         panic!(
             "{}\ncapacity {} is neither zero nor a multiple of granularity {granularity}",
@@ -249,7 +289,13 @@ fn randomized_against_vecdeque() {
     check_state(0, "initial state", &buf, &model, &history, g);
 
     for step in 1..=OPERATIONS {
-        let kind = rng.below(11);
+        let mut kind = rng.below(21);
+        // The value-returning removal operations need a live element; when the
+        // buffer is empty, fall back to a push instead of testing a panic here
+        // (surface.rs pins the panic behavior directly).
+        if model.is_empty() && matches!(kind, 14..=16) {
+            kind = 0;
+        }
         let op: String;
         let mut capacity_floor = None;
 
@@ -461,7 +507,319 @@ fn randomized_against_vecdeque() {
                     ),
                 );
             }
-            _ => unreachable!("rng.below(11) returned {kind}"),
+            11 => {
+                let new_len = rng.below(2 * g);
+                let value = rng.next() as u8;
+                op = format!("resize({new_len}, {value:#04x})");
+                guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| {
+                        buf.resize(new_len, value);
+                        model.resize(new_len, value);
+                    },
+                );
+            }
+            12 => {
+                let new_len = rng.below(2 * g);
+                let seed = rng.next();
+                op = format!("resize_with({new_len}, ..)");
+                guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| {
+                        let mut buf_state = seed;
+                        let mut model_state = seed;
+                        buf.resize_with(new_len, || {
+                            buf_state = buf_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            buf_state as u8
+                        });
+                        model.resize_with(new_len, || {
+                            model_state = model_state
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1);
+                            model_state as u8
+                        });
+                    },
+                );
+            }
+            13 => {
+                let index = rng.below(model.len() + 1);
+                let value = rng.next() as u8;
+                op = format!("insert({index}, {value:#04x})");
+                guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| {
+                        buf.insert(index, value);
+                        model.insert(index, value);
+                    },
+                );
+            }
+            14 => {
+                let index = rng.below(model.len());
+                op = format!("remove({index})");
+                let (got, want) = guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| (buf.remove(index), model.remove(index).unwrap()),
+                );
+                if got != want {
+                    panic!(
+                        "{}\nremove({index}) mismatch: buffer returned {got:#04x}, model returned {want:#04x}",
+                        failure_context(step, &op, &buf, &model, &history),
+                    );
+                }
+            }
+            15 => {
+                let index = rng.below(model.len());
+                op = format!("swap_remove_front({index})");
+                let (got, want) = guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| {
+                        (
+                            buf.swap_remove_front(index),
+                            model.swap_remove_front(index).unwrap(),
+                        )
+                    },
+                );
+                if got != want {
+                    panic!(
+                        "{}\nswap_remove_front({index}) mismatch: buffer returned {got:#04x}, model returned {want:#04x}",
+                        failure_context(step, &op, &buf, &model, &history),
+                    );
+                }
+            }
+            16 => {
+                let index = rng.below(model.len());
+                op = format!("swap_remove_back({index})");
+                let (got, want) = guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| {
+                        (
+                            buf.swap_remove_back(index),
+                            model.swap_remove_back(index).unwrap(),
+                        )
+                    },
+                );
+                if got != want {
+                    panic!(
+                        "{}\nswap_remove_back({index}) mismatch: buffer returned {got:#04x}, model returned {want:#04x}",
+                        failure_context(step, &op, &buf, &model, &history),
+                    );
+                }
+            }
+            17 => {
+                let value = rng.next() as u8;
+                let from_back = rng.next() & 1 == 0;
+                if from_back {
+                    op = format!("try_push_back({value:#04x})");
+                } else {
+                    op = format!("try_push_front({value:#04x})");
+                }
+                let observed = guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| {
+                        if from_back {
+                            let observed = *buf.try_push_back(value).unwrap_or_else(|_| {
+                                panic!("try_push_back failed to grow for {value:#04x}")
+                            });
+                            model.push_back(value);
+                            observed
+                        } else {
+                            let observed = *buf.try_push_front(value).unwrap_or_else(|_| {
+                                panic!("try_push_front failed to grow for {value:#04x}")
+                            });
+                            model.push_front(value);
+                            observed
+                        }
+                    },
+                );
+                if observed != value {
+                    panic!(
+                        "{}\ntry_push returned the wrong value: {observed:#04x} != {value:#04x}",
+                        failure_context(step, &op, &buf, &model, &history),
+                    );
+                }
+            }
+            18 => {
+                let value = rng.next() as u8;
+                let from_back = rng.next() & 1 == 0;
+                if from_back {
+                    op = format!("try_push_back_within_capacity({value:#04x})");
+                } else {
+                    op = format!("try_push_front_within_capacity({value:#04x})");
+                }
+                let capacity_before = buf.capacity();
+                let was_full = buf.len() == capacity_before;
+                let (succeeded, observed) = guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| {
+                        let result = if from_back {
+                            buf.try_push_back_within_capacity(value)
+                        } else {
+                            buf.try_push_front_within_capacity(value)
+                        };
+                        match result {
+                            Ok(stored) => {
+                                let observed = *stored;
+                                if from_back {
+                                    model.push_back(value);
+                                } else {
+                                    model.push_front(value);
+                                }
+                                (true, observed)
+                            }
+                            Err(returned) => (false, returned),
+                        }
+                    },
+                );
+                if was_full && succeeded {
+                    panic!(
+                        "{}\nwithin-capacity push succeeded on a full buffer",
+                        failure_context(step, &op, &buf, &model, &history),
+                    );
+                }
+                if !was_full && !succeeded {
+                    panic!(
+                        "{}\nwithin-capacity push failed with {} spare slots",
+                        failure_context(step, &op, &buf, &model, &history),
+                        capacity_before - buf.len(),
+                    );
+                }
+                if observed != value {
+                    panic!(
+                        "{}\nwithin-capacity push returned the wrong value: {observed:#04x} != {value:#04x}",
+                        failure_context(step, &op, &buf, &model, &history),
+                    );
+                }
+                if buf.capacity() != capacity_before {
+                    panic!(
+                        "{}\nwithin-capacity push changed capacity from {} to {}",
+                        failure_context(step, &op, &buf, &model, &history),
+                        capacity_before,
+                        buf.capacity(),
+                    );
+                }
+            }
+            19 => {
+                let at = rng.below(model.len() + 1);
+                op = format!("split_off({at}) then append");
+                guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| {
+                        let mut tail = buf.split_off(at);
+                        let mut model_tail = model.split_off(at);
+                        assert_eq!(
+                            tail.len(),
+                            model_tail.len(),
+                            "split_off length mismatch (at = {at})",
+                        );
+                        assert_eq!(
+                            tail.as_slice(),
+                            model_tail.iter().copied().collect::<Vec<_>>().as_slice(),
+                            "split_off contents mismatch (at = {at})",
+                        );
+                        assert!(
+                            tail.capacity() >= tail.len(),
+                            "split_off capacity {} is below len {}",
+                            tail.capacity(),
+                            tail.len(),
+                        );
+                        let tail_capacity = tail.capacity();
+                        buf.append(&mut tail);
+                        model.append(&mut model_tail);
+                        assert!(tail.is_empty(), "append left elements in the source");
+                        assert!(
+                            model_tail.is_empty(),
+                            "VecDeque::append left elements in the source",
+                        );
+                        assert_eq!(
+                            tail.capacity(),
+                            tail_capacity,
+                            "append changed the source capacity",
+                        );
+                    },
+                );
+            }
+            20 => {
+                let sub = if model.is_empty() { 5 } else { rng.below(5) };
+                let index = if sub == 0 {
+                    rng.below(model.len())
+                } else {
+                    rng.below(model.len() + 1)
+                };
+                op = format!("mutable accessors (case {sub}, index {index})");
+                guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| match sub {
+                        0 => {
+                            *buf.get_mut(index).unwrap() ^= 0x5A;
+                            *model.get_mut(index).unwrap() ^= 0x5A;
+                        }
+                        1 => {
+                            *buf.front_mut().unwrap() ^= 0x5A;
+                            *model.front_mut().unwrap() ^= 0x5A;
+                        }
+                        2 => {
+                            *buf.back_mut().unwrap() ^= 0x5A;
+                            *model.back_mut().unwrap() ^= 0x5A;
+                        }
+                        3 => {
+                            for (actual, expected) in buf.iter_mut().zip(model.iter_mut()) {
+                                *actual ^= 0x5A;
+                                *expected ^= 0x5A;
+                            }
+                        }
+                        4 => {
+                            assert!(buf.iter().copied().eq(model.iter().copied()));
+                        }
+                        _ => {
+                            assert!(buf.front_mut().is_none());
+                            assert!(buf.back_mut().is_none());
+                            assert!(buf.get_mut(0).is_none());
+                            assert!(buf.iter_mut().next().is_none());
+                        }
+                    },
+                );
+            }
+            _ => unreachable!("rng.below(21) returned {kind}"),
         }
 
         check_state(step, &op, &buf, &model, &history, g);
