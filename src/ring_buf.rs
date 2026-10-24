@@ -34,10 +34,9 @@ const MAX_CAPACITY: usize = isize::MAX as usize / 2;
 /// the creating process id and panic when data is accessed from another
 /// process; release builds omit that check.
 pub struct ByteRingBuf {
-    mapping: Option<Mapping>,
+    mapping: Mapping,
     start: usize,
     len: usize,
-    cap: usize,
 }
 
 // SAFETY: `ByteRingBuf` uniquely owns its mapping, and every mutation requires
@@ -56,10 +55,9 @@ impl ByteRingBuf {
     /// Creates an empty `ByteRingBuf` with capacity zero and no allocation.
     pub fn new() -> Self {
         Self {
-            mapping: None,
+            mapping: Mapping::empty(),
             start: 0,
             len: 0,
-            cap: 0,
         }
     }
 
@@ -95,10 +93,9 @@ impl ByteRingBuf {
         let cap = Self::round_up(capacity, gran)?;
         let mapping = Mapping::new(cap)?;
         Ok(Self {
-            mapping: Some(mapping),
+            mapping,
             start: 0,
             len: 0,
-            cap,
         })
     }
 
@@ -111,7 +108,7 @@ impl ByteRingBuf {
     /// Returns the total number of bytes the buffer can hold.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.cap
+        self.mapping.len()
     }
 
     /// Returns `true` if the buffer contains no readable bytes.
@@ -126,7 +123,7 @@ impl ByteRingBuf {
     /// `len == capacity` definition used by `VecDeque`.
     #[inline]
     pub fn is_full(&self) -> bool {
-        self.len == self.cap
+        self.len == self.mapping.len()
     }
 
     /// Returns the allocation granularity used for mirrored mappings.
@@ -154,18 +151,16 @@ impl ByteRingBuf {
         self.assert_process();
         let start = self.start;
         let len = self.len;
-        match self.mapping.as_ref() {
-            // SAFETY: `mapping` owns a live `2 * cap` byte mapping, and the
-            // invariants `start < cap` and `len <= cap` put the whole span
-            // `start .. start + len` inside it (a span crossing `cap` is
-            // covered by the second, aliasing view). Every byte is
-            // initialized: the kernel zeroes the backing object and only
-            // `&mut` methods ever write to it.
-            Some(mapping) => unsafe { slice::from_raw_parts(mapping.as_ptr().add(start), len) },
-            // No mapping exists exactly when the capacity is zero, so there
-            // are no readable bytes and the empty slice is correct.
-            None => &[],
+        if len == 0 {
+            return &[];
         }
+        // SAFETY: `mapping` owns a live `2 * cap` byte mapping, and the
+        // invariants `start < cap` and `len <= cap` put the whole span
+        // `start .. start + len` inside it (a span crossing `cap` is covered
+        // by the second, aliasing view). Every byte is initialized: the
+        // kernel zeroes the backing object and only `&mut` methods write to
+        // it.
+        unsafe { slice::from_raw_parts(self.mapping.as_ptr().add(start), len) }
     }
 
     /// Returns all readable bytes as one contiguous mutable slice.
@@ -176,15 +171,15 @@ impl ByteRingBuf {
         self.assert_process();
         let start = self.start;
         let len = self.len;
-        match self.mapping.as_mut() {
-            // SAFETY: as in `as_slice`, the span lies entirely inside the
-            // live mirrored mapping and is initialized. `&mut self` guarantees
-            // this is the only live reference to those bytes.
-            Some(mapping) => unsafe { slice::from_raw_parts_mut(mapping.as_ptr().add(start), len) },
+        if len == 0 {
             // SAFETY: a dangling, properly aligned pointer with length zero is
             // a valid empty slice; it is never dereferenced.
-            None => unsafe { slice::from_raw_parts_mut(NonNull::<u8>::dangling().as_ptr(), 0) },
+            return unsafe { slice::from_raw_parts_mut(NonNull::<u8>::dangling().as_ptr(), 0) };
         }
+        // SAFETY: as in `as_slice`, the span lies entirely inside the live
+        // mirrored mapping and is initialized. `&mut self` guarantees this is
+        // the only live reference to those bytes.
+        unsafe { slice::from_raw_parts_mut(self.mapping.as_ptr().add(start), len) }
     }
 
     /// Returns an iterator over the readable bytes in logical order.
@@ -273,21 +268,20 @@ impl ByteRingBuf {
     #[inline]
     pub fn writable(&mut self) -> &mut [u8] {
         self.assert_process();
-        let index = self.write_index();
-        let spare = self.cap - self.len;
-        match self.mapping.as_mut() {
-            // SAFETY: `index` is `start + len` reduced modulo `cap`, so it is
-            // within `0..cap`; `spare` is `cap - len`, and
-            // `index + spare <= start + cap <= 2 * cap`, which is inside the
-            // live mirrored mapping. The bytes are initialized and `&mut
-            // self` makes this the only live reference.
-            Some(mapping) => unsafe {
-                slice::from_raw_parts_mut(mapping.as_ptr().add(index), spare)
-            },
-            // SAFETY: see `as_mut_slice`; with no mapping the capacity is zero
-            // and therefore the spare capacity is zero.
-            None => unsafe { slice::from_raw_parts_mut(NonNull::<u8>::dangling().as_ptr(), 0) },
+        let cap = self.mapping.len();
+        let spare = cap - self.len;
+        if spare == 0 {
+            // SAFETY: a dangling, properly aligned pointer with length zero is
+            // a valid empty slice; it is never dereferenced.
+            return unsafe { slice::from_raw_parts_mut(NonNull::<u8>::dangling().as_ptr(), 0) };
         }
+        let index = self.write_index();
+        // SAFETY: `index` is `start + len` reduced modulo `cap`, so it is
+        // within `0..cap`; `spare` is `cap - len`, and
+        // `index + spare <= start + cap <= 2 * cap`, which is inside the live
+        // mirrored mapping. The bytes are initialized and `&mut self` makes
+        // this the only live reference.
+        unsafe { slice::from_raw_parts_mut(self.mapping.as_ptr().add(index), spare) }
     }
 
     /// Makes the first `n` bytes written through [`writable`](Self::writable)
@@ -300,7 +294,7 @@ impl ByteRingBuf {
     #[inline]
     pub fn commit(&mut self, n: usize) {
         self.assert_process();
-        let spare = self.cap - self.len;
+        let spare = self.mapping.len() - self.len;
         assert!(
             n <= spare,
             "cannot commit {n} bytes when only {spare} spare bytes remain"
@@ -324,8 +318,8 @@ impl ByteRingBuf {
             self.len
         );
         self.start += n;
-        if self.start >= self.cap {
-            self.start -= self.cap;
+        if self.start >= self.mapping.len() {
+            self.start -= self.mapping.len();
         }
         self.len -= n;
         if self.len == 0 {
@@ -414,8 +408,8 @@ impl ByteRingBuf {
         // is initialized.
         let value = unsafe { *self.base_ptr().add(index) };
         self.start += 1;
-        if self.start >= self.cap {
-            self.start -= self.cap;
+        if self.start >= self.mapping.len() {
+            self.start -= self.mapping.len();
         }
         self.len -= 1;
         if self.len == 0 {
@@ -674,13 +668,13 @@ impl ByteRingBuf {
     /// Asserts, in debug builds, that the mapping belongs to the current
     /// process.
     ///
-    /// A zero-capacity buffer has no mapping and is not checked. Release
-    /// builds compile this check out entirely.
+    /// A zero-capacity buffer owns no mapped address space and is not checked.
+    /// Release builds compile this check out entirely.
     #[inline]
     fn assert_process(&self) {
         #[cfg(debug_assertions)]
-        if let Some(mapping) = &self.mapping {
-            mapping.assert_process();
+        if self.mapping.len() != 0 {
+            self.mapping.assert_process();
         }
     }
 
@@ -689,28 +683,23 @@ impl ByteRingBuf {
     /// This runs after every public mutating method. The `push_*_mut` methods
     /// cannot call it while returning their borrow, so [`write_back`] and
     /// [`write_front`] run it before handing the slot back.
-    /// It checks that a mapping exists exactly when the capacity is non-zero,
-    /// that the capacity is a granularity multiple, and that `start`/`len` are
-    /// in range.
+    /// It checks that the mapped capacity is zero or a granularity multiple
+    /// and that `start`/`len` are in range.
     #[cfg(debug_assertions)]
     fn debug_assert_invariants(&self) {
-        debug_assert_eq!(
-            self.mapping.is_some(),
-            self.cap > 0,
-            "mapping presence must match a non-zero capacity"
-        );
-        if self.cap == 0 {
+        let cap = self.mapping.len();
+        if cap == 0 {
             debug_assert_eq!(self.start, 0, "start must be zero when cap is zero");
         } else {
-            debug_assert!(self.start < self.cap, "start must be below capacity");
+            debug_assert!(self.start < cap, "start must be below capacity");
             let gran = granularity().expect("a live mapping must have a valid granularity");
             debug_assert_eq!(
-                self.cap % gran,
+                cap % gran,
                 0,
                 "capacity must be a multiple of the granularity"
             );
         }
-        debug_assert!(self.len <= self.cap, "len must not exceed capacity");
+        debug_assert!(self.len <= cap, "len must not exceed capacity");
         debug_assert!(
             self.len != 0 || self.start == 0,
             "an empty buffer must have start == 0"
@@ -720,25 +709,18 @@ impl ByteRingBuf {
     /// Returns the index at which the next written byte is stored.
     #[inline]
     fn write_index(&self) -> usize {
+        let cap = self.mapping.len();
         let index = self.start + self.len;
-        if index >= self.cap {
-            index - self.cap
-        } else {
-            index
-        }
+        if index >= cap { index - cap } else { index }
     }
 
     /// Returns the base pointer of the backing mapping.
     ///
     /// Callers must keep every offset within `0..2 * cap` and may only
-    /// dereference the pointer when a mapping exists, which is exactly when the
-    /// capacity is non-zero.
+    /// dereference the pointer when the capacity is non-zero.
     #[inline]
     fn base_ptr(&self) -> *mut u8 {
-        match &self.mapping {
-            Some(mapping) => mapping.as_ptr(),
-            None => NonNull::<u8>::dangling().as_ptr(),
-        }
+        self.mapping.as_ptr()
     }
 
     /// Returns the physical offset of the readable byte at logical `index`.
@@ -752,11 +734,8 @@ impl ByteRingBuf {
         let offset = self.start + index;
         // `start < cap` and `index < len <= cap`, so the sum is below `2 * cap`
         // and needs at most this one wrap.
-        Some(if offset >= self.cap {
-            offset - self.cap
-        } else {
-            offset
-        })
+        let cap = self.mapping.len();
+        Some(if offset >= cap { offset - cap } else { offset })
     }
 
     /// Writes `value` at the back of the buffer, assuming it has spare
@@ -789,7 +768,7 @@ impl ByteRingBuf {
     fn write_front(&mut self, value: u8) -> &mut u8 {
         debug_assert!(!self.is_full(), "write_front requires spare capacity");
         self.start = if self.start == 0 {
-            self.cap - 1
+            self.mapping.len() - 1
         } else {
             self.start - 1
         };
@@ -834,14 +813,13 @@ impl ByteRingBuf {
     fn grow_to(&mut self, requested: usize) -> Result<(), TryReserveError> {
         let gran = granularity()?;
         let new_cap = Self::round_up(requested, gran)?;
-        if new_cap <= self.cap {
+        if new_cap <= self.mapping.len() {
             return Ok(());
         }
         let mapping = Mapping::new(new_cap)?;
         self.copy_readable_to(mapping.as_ptr());
-        self.mapping = Some(mapping);
+        self.mapping = mapping;
         self.start = 0;
-        self.cap = new_cap;
         Ok(())
     }
 
@@ -857,25 +835,23 @@ impl ByteRingBuf {
         } else {
             min_capacity
         };
-        if target >= self.cap {
+        if target >= self.mapping.len() {
             return Ok(());
         }
         if target == 0 {
-            self.mapping = None;
+            self.mapping = Mapping::empty();
             self.start = 0;
-            self.cap = 0;
             return Ok(());
         }
         let gran = granularity()?;
         let new_cap = Self::round_up(target, gran)?;
-        if new_cap >= self.cap {
+        if new_cap >= self.mapping.len() {
             return Ok(());
         }
         let mapping = Mapping::new(new_cap)?;
         self.copy_readable_to(mapping.as_ptr());
-        self.mapping = Some(mapping);
+        self.mapping = mapping;
         self.start = 0;
-        self.cap = new_cap;
         Ok(())
     }
 
@@ -903,7 +879,7 @@ impl ByteRingBuf {
             .len
             .checked_add(additional)
             .ok_or_else(TryReserveError::capacity_overflow)?;
-        if needed <= self.cap {
+        if needed <= self.mapping.len() {
             return Ok(());
         }
         let target = if exact {
@@ -911,7 +887,7 @@ impl ByteRingBuf {
         } else {
             // Saturating never wraps; a saturated target is rejected by
             // `round_up` as a capacity overflow.
-            self.cap.saturating_mul(2).max(needed)
+            self.mapping.len().saturating_mul(2).max(needed)
         };
         self.grow_to(target)
     }
@@ -1713,7 +1689,7 @@ mod tests {
     #[test]
     fn debug_pid_misuse_panics() {
         let mut b = ByteRingBuf::with_capacity(ByteRingBuf::capacity_granularity());
-        b.mapping.as_mut().unwrap().poison_pid_for_test();
+        b.mapping.poison_pid_for_test();
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.as_slice()));
         assert!(got.is_err());
     }

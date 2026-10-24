@@ -95,6 +95,8 @@ No copy-to-front, no two-span parser, and no wrap branch in the parser.
 - The backing pages are zero-filled by the kernel before first use, so a
   `BufMut` caller cannot read uninitialized memory even if it advances without
   writing.
+- The release layout is four words: the mapping pointer and capacity, plus
+  `start` and `len`. Debug builds add one word for the fork-guard pid.
 
 ## API
 

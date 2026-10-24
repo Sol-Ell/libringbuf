@@ -151,6 +151,19 @@ pub(crate) struct Mapping {
 }
 
 impl Mapping {
+    /// Creates the zero-capacity sentinel used by an empty [`ByteRingBuf`].
+    ///
+    /// It owns no address space; [`Drop`] is a no-op for it. The dangling
+    /// pointer is never dereferenced because the buffer's capacity is zero.
+    pub(crate) fn empty() -> Self {
+        Self {
+            base: NonNull::dangling(),
+            cap: 0,
+            #[cfg(debug_assertions)]
+            pid: current_pid(),
+        }
+    }
+
     /// Creates a mirrored mapping of `cap` bytes.
     ///
     /// `cap` must be non-zero and a multiple of [`granularity`]. The backing
@@ -279,7 +292,6 @@ impl Mapping {
     }
 
     /// Returns the capacity of one view, in bytes.
-    #[allow(dead_code)] // Used by the backend tests; `ByteRingBuf` keeps its own `cap` field.
     pub(crate) fn len(&self) -> usize {
         self.cap
     }
@@ -303,6 +315,9 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
+        if self.cap == 0 {
+            return;
+        }
         // `cap * 2` was checked when the mapping was created, so the length
         // here matches the original reservation exactly.
         unmap(self.base, self.cap * 2);

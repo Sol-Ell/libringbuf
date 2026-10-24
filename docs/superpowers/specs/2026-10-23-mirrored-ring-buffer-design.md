@@ -214,18 +214,23 @@ alias each other even though both lie inside the same 2×cap virtual reservation
 
 ```rust
 pub struct ByteRingBuf {
-    mapping: Option<Mapping>, // None iff cap == 0
-    start:   usize,           // 0 <= start < cap, or 0 when cap == 0
-    len:     usize,           // 0 <= len <= cap
-    cap:     usize,           // 0, or a multiple of capacity_granularity()
+    mapping: Mapping, // `Mapping::empty()` owns no address space and has len 0
+    start:   usize,   // 0 <= start < cap, or 0 when cap == 0
+    len:     usize,   // 0 <= len <= cap
 }
 ```
 
+`cap` is not stored separately: `cap == mapping.len()`. This keeps the
+release layout to four words (`Mapping` is a base pointer plus its capacity,
+followed by `start` and `len`). Debug builds add the debug-only pid to
+`Mapping`, making the struct five words there.
+
 Invariants:
 
-1. `mapping.is_none() == (cap == 0)`.
-2. If `cap > 0`, `cap` is a multiple of the platform granularity, and
-   `mapping.len() == cap`.
+1. `cap == mapping.len()`; `cap == 0` is represented by the empty sentinel,
+   which owns no mapped address space.
+2. If `cap > 0`, `cap` is a multiple of the platform granularity, and the
+   mapping owns `2 * cap` bytes of address space.
 3. `start < cap` (and `start == 0` when `cap == 0`).
 4. `len <= cap`.
 5. When `len == 0`, `start == 0` (normalized on every operation that empties
@@ -238,7 +243,8 @@ Invariants:
    time) and remains initialized. No `MaybeUninit` tracking is needed.
 8. In debug builds, `Mapping` records the process id that created it, and every
    data-touching method asserts the current pid matches. Release builds omit the
-   field and the check. A zero-capacity buffer has no mapping and no check.
+   field and the check. The zero-capacity sentinel has no address space and is
+   not checked.
 
 Debug builds assert these invariants after every public mutating method.
 
