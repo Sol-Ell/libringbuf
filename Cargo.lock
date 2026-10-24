@@ -249,6 +249,8 @@ dependencies = [
  "bytes",
  "criterion",
  "libc",
+ "serde",
+ "serde_json",
  "windows-sys",
 ]
 

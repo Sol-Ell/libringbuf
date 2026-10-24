@@ -14,6 +14,8 @@ mod into_iter;
 mod mapping;
 mod os;
 mod ring_buf;
+#[cfg(feature = "serde")]
+mod serde_impl;
 
 pub use drain::Drain;
 pub use error::TryReserveError;
