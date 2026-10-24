@@ -174,3 +174,51 @@ fn clone_panic_leaves_a_valid_partial_buffer() {
     drop(b);
     assert_eq!(drops.load(Ordering::SeqCst), 4);
 }
+
+#[test]
+fn extend_from_slice_clone_panic_keeps_a_wrapped_prefix() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let clones = Arc::new(AtomicUsize::new(0));
+    let make = |value: u32| PanicOnClone {
+        value,
+        drops: Arc::clone(&drops),
+        clones: Arc::clone(&clones),
+    };
+
+    let mut b = RingBuf::with_capacity(8);
+    let cap = b.capacity();
+    // Fill with moves so the clone counter is still zero when the extend runs.
+    for value in 0..cap as u32 {
+        b.push_back(make(value));
+    }
+    assert_eq!(b.len(), cap);
+
+    // Move `start` to the middle so the append below runs on a wrapped buffer.
+    b.drain(..cap / 2).for_each(drop);
+    assert_eq!(b.len(), cap / 2);
+
+    drops.store(0, Ordering::SeqCst);
+    clones.store(0, Ordering::SeqCst);
+    let src: Vec<PanicOnClone> = (0..5).map(|i| make(1_000 + i)).collect();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        b.extend_from_slice(&src);
+    }));
+    assert!(result.is_err());
+
+    // The second clone panics, so exactly one new element was published and it
+    // is still live (no leak, no extra drop).
+    assert_eq!(b.len(), cap / 2 + 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    let mut expected: Vec<u32> = (cap as u32 / 2..cap as u32).collect();
+    expected.push(1_000);
+    assert_eq!(
+        b.iter().map(|item| item.value).collect::<Vec<_>>(),
+        expected
+    );
+
+    b.clear();
+    assert_eq!(drops.load(Ordering::SeqCst), cap / 2 + 1);
+}

@@ -831,15 +831,74 @@ impl<T> RingBuf<T> {
     /// element alignment exceeds the platform granularity, if the operating
     /// system refuses the new mapping, or if `T::clone` panics. If a clone
     /// panics, the elements cloned before it remain in the buffer.
+    #[inline]
     pub fn extend_from_slice(&mut self, src: &[T])
     where
         T: Clone,
     {
         self.assert_process();
         self.reserve(src.len());
-        for item in src {
-            self.push_back(item.clone());
+        if src.is_empty() {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
+            return;
         }
+        if Self::SIZE == 0 {
+            // Zero-sized elements occupy no storage, but cloning can still
+            // panic and the resulting values must still be owned by the
+            // buffer. Publish one logical element per successful clone; the
+            // write itself touches no memory.
+            for item in src {
+                let value = item.clone();
+                self.len = self.len.checked_add(1).expect("capacity overflow");
+                // SAFETY: `T` is zero-sized, so the dangling mapping pointer is
+                // aligned and `write` performs no memory access. Ownership of
+                // `value` moves into the logical element, and `Drop` later
+                // drops it exactly once.
+                unsafe { self.mapping.as_ptr().write(value) };
+            }
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
+            return;
+        }
+
+        // `reserve` guarantees room for every source element, and the mirror
+        // makes the spare region starting at `write_index()` one contiguous
+        // span, so the clones can be written directly into that span instead of
+        // going through `push_back` (which re-checks capacity and recomputes
+        // the index per element). A guard publishes the already-written prefix
+        // if a `clone` panics, so those elements stay live instead of leaking.
+        let base = self.mapping.as_ptr();
+        let index = self.write_index();
+        // SAFETY: `reserve` made room for `src.len()` elements, so the slots
+        // starting at `write_index()` are spare and uninitialized. `index` is
+        // below `cap`, and `index + src.len() <= start + cap <= 2 * cap`; an
+        // index at or above `cap` is covered by the second, aliasing mapping
+        // view, so the whole span is one contiguous `MaybeUninit` slice.
+        let spare = unsafe {
+            slice::from_raw_parts_mut(base.add(index).cast::<MaybeUninit<T>>(), src.len())
+        };
+        // Adds the number of completed writes to `len`, even on unwind.
+        struct PublishOnDrop<'a> {
+            len: &'a mut usize,
+            written: usize,
+        }
+        impl Drop for PublishOnDrop<'_> {
+            fn drop(&mut self) {
+                *self.len += self.written;
+            }
+        }
+        let mut published = PublishOnDrop {
+            len: &mut self.len,
+            written: 0,
+        };
+        for (slot, item) in spare.iter_mut().zip(src) {
+            // Evaluates the clone before touching the slot, so a panicking
+            // clone leaves the slot uninitialized and `written` unchanged.
+            slot.write(item.clone());
+            published.written += 1;
+        }
+        drop(published);
         #[cfg(debug_assertions)]
         self.debug_assert_invariants();
     }
@@ -2463,6 +2522,26 @@ mod tests {
         b.extend_from_slice(&src);
         assert!(b.capacity() >= src.len());
         assert_eq!(b.as_slice(), &src[..]);
+    }
+
+    #[test]
+    fn extend_from_slice_crosses_the_mirror_boundary() {
+        let g = RingBuf::<u8>::capacity_granularity();
+        let cap = 2 * g;
+        let mut b = RingBuf::<u8>::with_capacity(cap);
+        b.extend_from_slice(&std::vec![7u8; cap]);
+
+        // After draining half the front and dropping two more from the tail,
+        // the append starts at `cap - 2` and runs into the second mapping view.
+        b.drain(..cap / 2).for_each(drop);
+        b.truncate(cap / 2 - 2);
+        assert_eq!(b.start, cap / 2);
+        assert_eq!(b.start + b.len, cap - 2);
+
+        b.extend_from_slice(&[1, 2, 3, 4]);
+        let mut expected = std::vec![7u8; cap / 2 - 2];
+        expected.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(b.as_slice(), &expected[..]);
     }
 
     #[test]

@@ -8,6 +8,7 @@ thread_local! {
     static DROPS: Cell<usize> = const { Cell::new(0) };
 }
 
+#[derive(Clone)]
 struct Zst;
 
 impl Drop for Zst {
@@ -55,4 +56,19 @@ fn zst_set_len_growth_on_an_inhabited_type() {
     assert_eq!(drops(), 1);
     drop(b);
     assert_eq!(drops(), 3);
+}
+
+#[test]
+fn zst_extend_from_slice_owns_every_clone() {
+    let src = [Zst, Zst, Zst];
+    let mut b = RingBuf::<Zst>::new();
+    b.extend_from_slice(&src);
+    assert_eq!(b.len(), 3);
+    assert_eq!(drops(), 0);
+
+    drop(b);
+    assert_eq!(drops(), 3);
+
+    drop(src);
+    assert_eq!(drops(), 6);
 }
