@@ -3,11 +3,13 @@
 A `VecDeque`-shaped ring buffer whose readable and spare regions are each
 always one contiguous slice.
 
-`libringbuf` maps one region of physical memory twice, back to back, so virtual
-byte `i` and virtual byte `i + capacity` are the same byte. Pending elements are
-always one `&[T]`, and free capacity is always one `&mut [T]`, even when the
-logical contents wrap. Consuming data moves a start index; it never moves data,
-and there is no copy-to-front fallback.
+`libringbuf` maps one region of physical memory twice, back to back. For a
+non-zero-sized `T`, byte `i` and byte `i + capacity() * size_of::<T>()` are the
+same physical byte; zero-sized types need no mapping at all. Readable elements
+are always one `&[T]`, and free capacity is always one `&mut [MaybeUninit<T>]`
+(`UninitSlice` through `bytes::BufMut`), even when the logical contents wrap.
+Consuming data moves a start index; it never moves data, and there is no
+copy-to-front fallback.
 
 ## Why
 
@@ -137,8 +139,10 @@ fresh buffer. The full rules are in the `map` documentation.
   `swap_remove_front`, `swap_remove_back`, `truncate`, `clear`, `drain`,
   `retain`, `retain_mut`, `resize`, `resize_with`, `split_off`, `append`.
 - Views and iteration: `as_slice`, `as_mut_slice`, `spare_capacity_mut`,
-  `set_len`, `iter`, `iter_mut`, plus `Deref`/`DerefMut` to `[T]` for slice
-  methods.
+  `iter`, `iter_mut`, plus `Deref`/`DerefMut` to `[T]` for slice methods.
+- Unsafe publishing: `unsafe set_len` sets the readable length after the caller
+  initializes spare slots. Growing requires those slots to hold initialized `T`
+  values; shrinking does not drop the abandoned elements.
 - Capacity management: `reserve`, `try_reserve`, `reserve_exact`,
   `try_reserve_exact`, `shrink_to`, `shrink_to_fit`, `capacity_granularity`.
 - Traits: `Clone`, `Debug`, `PartialEq`, `Eq`, `Extend`, `FromIterator`,
@@ -155,13 +159,13 @@ The complete surface, with examples, is in the generated rustdoc: run
 - The byte capacity is always either zero or a multiple of the platform
   granularity, which `capacity_granularity()` returns. Requests round up, so
   `with_capacity(1)` may allocate more than one element's worth of space.
-- For a non-zero capacity, `align_of::<T>()` must not exceed
-  `capacity_granularity()`. An over-aligned type makes construction and
+- For a non-zero-sized `T` with a non-zero capacity, `align_of::<T>()` must not
+  exceed `capacity_granularity()`. An over-aligned type makes construction and
   reservation fail with `TryReserveError`: `with_capacity`, `reserve`, and the
   other infallible methods panic, while the `try_*` methods return the error. A
   zero-capacity buffer still works.
-- Zero-sized types never allocate. `capacity()` is `usize::MAX`, and a ZST
-  buffer is limited only by the length counter.
+- Zero-sized types never allocate, even when over-aligned. `capacity()` is
+  `usize::MAX`, and a ZST buffer is limited only by the length counter.
 - Use the `try_*` constructors and reservation methods when allocation failure
   must be handled instead of panicking.
 
@@ -183,12 +187,17 @@ them, and never use one buffer in both the parent and the child.
 
 | Platform | Backend | Status |
 | --- | --- | --- |
-| Linux x86_64 / aarch64 | `memfd_create` + `mmap` twice | Supported; runtime-tested |
-| macOS x86_64 / aarch64 | `shm_open` + `mmap` twice | Supported; compile-checked, runtime verification pending |
-| Windows 10 1803+ / Server 2016+ x86_64 | pagefile-backed section + two views | Supported; compile-checked, runtime verification pending |
+| Linux x86_64 | `memfd_create` + `mmap` twice | Supported; runtime-tested |
+| Linux aarch64 | `memfd_create` + `mmap` twice | Untested; no aarch64-Linux CI leg |
+| macOS x86_64 / aarch64 | `shm_open` + `mmap` twice | Implemented; compile-checked, runtime verification pending |
+| Windows 10 1803+ / Server 2016+ x86_64 | pagefile-backed section + two views | Implemented; compile-checked, runtime verification pending |
 | Android | `memfd_create` syscall | Tier 2 |
 | FreeBSD / NetBSD / OpenBSD / DragonFly | `shm_open` | Tier 2 |
 | 32-bit targets | Same backends; capacity capped at about 1 GiB | Tier 2 |
+
+Only Linux x86_64 has a runtime-tested backend in this repository. The macOS
+and Windows backends are implemented and compile-checked in CI, but their native
+runtime verification is still pending.
 
 Windows resolves `VirtualAlloc2` and `MapViewOfFile3` at runtime, so binaries
 still load on older Windows versions and fallible construction returns an error
@@ -212,8 +221,9 @@ license][mit], at your option. The full texts are in `LICENSE-APACHE` and
 ## Design
 
 This README is the user guide. The design rationale, invariants, safety
-argument, and platform notes live in the
-[design specification](docs/superpowers/specs/2026-10-24-generic-ring-buffer-design.md).
+argument, and platform notes live in
+`docs/superpowers/specs/2026-10-24-generic-ring-buffer-design.md` in this
+repository.
 
 [apache]: https://www.apache.org/licenses/LICENSE-2.0
 [mit]: https://opensource.org/licenses/MIT
