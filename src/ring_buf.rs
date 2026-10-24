@@ -1197,6 +1197,22 @@ impl<T> RingBuf<T> {
         value
     }
 
+    /// Removes and returns the element at logical position `index`, or `None`
+    /// if `index >= len`.
+    ///
+    /// Unlike [`remove`](Self::remove), this method does not panic for an
+    /// out-of-bounds index; the buffer is left unchanged in that case. In debug
+    /// builds it still panics if the buffer is accessed from a different
+    /// process, like every other operation.
+    pub fn try_remove(&mut self, index: usize) -> Option<T> {
+        self.assert_process();
+        if index < self.len {
+            Some(self.remove(index))
+        } else {
+            None
+        }
+    }
+
     /// Removes and returns the element at logical position `index`, replacing
     /// it with the front element.
     ///
@@ -1205,7 +1221,9 @@ impl<T> RingBuf<T> {
     /// Unlike `VecDeque::swap_remove_front`, which returns `Option<T>`, this
     /// method returns `T` and panics when `index` is out of bounds. That
     /// deliberate deviation matches [`remove`](Self::remove) and the rest of
-    /// this buffer's checked-index API.
+    /// this buffer's checked-index API. Use
+    /// [`try_swap_remove_front`](Self::try_swap_remove_front) for the
+    /// non-panicking form.
     ///
     /// # Panics
     ///
@@ -1241,6 +1259,22 @@ impl<T> RingBuf<T> {
     }
 
     /// Removes and returns the element at logical position `index`, replacing
+    /// it with the front element, or returns `None` if `index >= len`.
+    ///
+    /// Unlike [`swap_remove_front`](Self::swap_remove_front), this method does
+    /// not panic for an out-of-bounds index; the buffer is left unchanged in
+    /// that case. In debug builds it still panics if the buffer is accessed
+    /// from a different process.
+    pub fn try_swap_remove_front(&mut self, index: usize) -> Option<T> {
+        self.assert_process();
+        if index < self.len {
+            Some(self.swap_remove_front(index))
+        } else {
+            None
+        }
+    }
+
+    /// Removes and returns the element at logical position `index`, replacing
     /// it with the back element.
     ///
     /// This is O(1) but does not preserve the order of the remaining elements.
@@ -1248,7 +1282,9 @@ impl<T> RingBuf<T> {
     /// Unlike `VecDeque::swap_remove_back`, which returns `Option<T>`, this
     /// method returns `T` and panics when `index` is out of bounds. That
     /// deliberate deviation matches [`remove`](Self::remove) and the rest of
-    /// this buffer's checked-index API.
+    /// this buffer's checked-index API. Use
+    /// [`try_swap_remove_back`](Self::try_swap_remove_back) for the
+    /// non-panicking form.
     ///
     /// # Panics
     ///
@@ -1281,6 +1317,22 @@ impl<T> RingBuf<T> {
         // and returns it without running its destructor.
         self.pop_back()
             .expect("len is non-zero after the bounds check")
+    }
+
+    /// Removes and returns the element at logical position `index`, replacing
+    /// it with the back element, or returns `None` if `index >= len`.
+    ///
+    /// Unlike [`swap_remove_back`](Self::swap_remove_back), this method does
+    /// not panic for an out-of-bounds index; the buffer is left unchanged in
+    /// that case. In debug builds it still panics if the buffer is accessed
+    /// from a different process.
+    pub fn try_swap_remove_back(&mut self, index: usize) -> Option<T> {
+        self.assert_process();
+        if index < self.len {
+            Some(self.swap_remove_back(index))
+        } else {
+            None
+        }
     }
 
     /// Ensures capacity for at least `additional` more elements.

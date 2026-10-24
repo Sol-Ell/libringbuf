@@ -235,8 +235,11 @@ impl<T> RingBuf<T> {
     pub fn append(&mut self, other: &mut Self);
     pub fn insert(&mut self, index: usize, value: T);
     pub fn remove(&mut self, index: usize) -> T;
+    pub fn try_remove(&mut self, index: usize) -> Option<T>;
     pub fn swap_remove_front(&mut self, index: usize) -> T;
+    pub fn try_swap_remove_front(&mut self, index: usize) -> Option<T>;
     pub fn swap_remove_back(&mut self, index: usize) -> T;
+    pub fn try_swap_remove_back(&mut self, index: usize) -> Option<T>;
 
     pub fn map<U, F>(self, f: F) -> RingBuf<U>
     where F: FnMut(T) -> U;
@@ -302,7 +305,10 @@ Semantics notes:
 - `insert`/`remove` are the `VecDeque` middle operations: O(n) element moves,
   out-of-bounds panic, and `insert` grows when full. `swap_remove_front` and
   `swap_remove_back` are O(1): they swap the target with that end and pop it
-  (`swap_remove_back` is `Vec::swap_remove`).
+  (`swap_remove_back` is `Vec::swap_remove`). The `try_remove`,
+  `try_swap_remove_front`, and `try_swap_remove_back` forms return `None` for
+  `index >= len` and leave the buffer unchanged; the panicking forms remain for
+  the checked-index API.
 - `map` maps every element and consumes the ring. It has three paths:
   1. **same size** with a compatible alignment: reinterpret the mapping,
      preserving capacity, `start`, and the mapping;
@@ -890,23 +896,23 @@ pid and asserts no panic.
 
 ## 19. Documentation changes
 
-- README: rewrite it as end-user documentation in the style of the tokio-rs
-  crates, not as the owner's project notebook:
-  - title, one-sentence pitch, and a badge row (crates.io, docs.rs, CI);
-  - a short "Why" (the mirror gives one contiguous readable slice and one
-    contiguous spare slice, with no copy-to-front);
+- README: keep it end-user documentation, not the owner's project notebook:
+  - title and one-sentence pitch;
+  - an introduction that briefly covers the mirrored-mapping idea, the
+    `start`/`len` implementation, the difference from `VecDeque` (including the
+    panicking removals and their `try_*` forms), and the main benefits and
+    drawbacks;
   - install line and feature flags (`bytes`, `serde`, both default-off);
   - a generic quick-start example that compiles under default features;
-  - a byte I/O example using `Buf`/`BufMut`, written with hidden
-    `#[cfg(feature = "bytes")]` doctest lines so the same README renders once
-    and passes doctests with and without the feature;
-  - a `map` example showing in-place reuse for a same-sized type and the
-    iterator/`Result` fallback for fallible mapping;
-  - short API highlights, platform support, the user-facing capacity/alignment/
-    ZST rules, MSRV, license, and links to docs.rs and the design spec.
-  Remove owner notes and implementation minutiae (fork-guard mechanics, the
-  four-word layout proof, `lcm` arithmetic) from README; those stay in this spec
-  and in rustdoc. Verify doctests under default features, `bytes`, `serde`, and
+  - the user-facing capacity/alignment/ZST rules, fork restriction, platform
+    support, MSRV, and license;
+  - a developer-documentation note saying the `docs/superpowers/` design and
+    plan notes are for maintainers, are not part of the public API, and may
+    change without notice.
+  Do not include the byte I/O, serde, `map`, API-highlights, "Why", or threads
+  sections; the feature table may still name `bytes` and `serde`. Remove owner
+  notes and implementation minutiae. No badge row is required when there is no
+  remote or published crate. Verify doctests under default features and
   `--all-features`.
 - Old spec (`2026-10-23-...`): mark the generic non-goal, the byte-only API,
   and the zero-init-as-valid-`T` argument as superseded by this document.

@@ -3,26 +3,39 @@
 A `VecDeque`-shaped ring buffer whose readable and spare regions are each
 always one contiguous slice.
 
-`libringbuf` maps one region of physical memory twice, back to back. For a
-non-zero-sized `T`, byte `i` and byte `i + capacity() * size_of::<T>()` are the
-same physical byte; zero-sized types need no mapping at all. Readable elements
-are always one `&[T]`, and free capacity is always one `&mut [MaybeUninit<T>]`
-(`UninitSlice` through `bytes::BufMut`), even when the logical contents wrap.
-Consuming from the front or the back advances an index rather than moving data,
-and there is no copy-to-front fallback; middle operations (a middle `drain`,
-`insert`, `remove`, `retain`) and growth do move elements.
+## Introduction
 
-## Why
+A conventional ring buffer wraps around its backing storage, so its readable
+and free regions can each be split into two slices. Every parser, vectored I/O
+call, and bulk copy then has to handle the split or move data to the front.
+`libringbuf` removes that choice: a buffer maps one region of physical memory
+twice, back to back, so its contents are always one `&[T]` and its spare
+capacity is always one `&mut [MaybeUninit<T>]`, even when the logical contents
+wrap.
 
-A server reads a request in pieces. Between reads, the parser needs the
-still-unconsumed bytes as one slice. A conventional ring buffer splits that slice
-at the wrap point, so the implementation either copies the pending bytes to the
-front or teaches every parser and vectored-I/O call site about two spans. Both
-costs land on the hot path.
+The implementation keeps two indices, `start` and `len`, over the mirrored
+mapping. Reading, pushing, and popping at either end only adjust those indices;
+they never copy the live contents. The mapping is reserved at capacity time,
+capacity is measured in elements, and the byte capacity is rounded to the
+platform's mapping granularity. Reads and writes in steady state allocate
+nothing.
 
-The second mapping removes the choice. Both halves of the ring are visible at
-once, which makes the readable and spare regions single spans at every
-`start`/`len`. Steady-state reads and writes allocate nothing.
+Compared with `VecDeque`, the collection surface is familiar — push and pop at
+both ends, indexing, `insert`/`remove`, `drain`, `retain`, `resize`,
+`split_off`, `append`, `extend_from_slice`, and iterators — but slice access is
+different. `as_slice` and `spare_capacity_mut` each return a single span
+instead of a front/back pair, which is the reason to use this crate. The
+checked-index removals are also different: `remove`, `swap_remove_front`, and
+`swap_remove_back` return `T` and panic when the index is out of bounds; the
+non-panicking `try_remove`, `try_swap_remove_front`, and
+`try_swap_remove_back` return `Option<T>` and leave the buffer unchanged.
+
+The main benefits are one-span reads and writes, O(1) front and back
+operations, no copy-to-front fallback, and support for any `T`, including
+`Drop` types and zero-sized types. The main costs are two times the virtual
+address space, one mapping per buffer, platform and fork restrictions,
+capacity rounded to the mapping granularity, an alignment limit for
+non-zero-sized types, and a single-owner design rather than a concurrent queue.
 
 ## Install
 
@@ -68,119 +81,7 @@ assert_eq!(events.pop_back().map(|event| event.id), Some(2));
 assert_eq!(events.as_slice(), &[Event { id: 0, kind: 1 }, Event { id: 1, kind: 0 }]);
 ```
 
-The API follows `VecDeque`: push and pop at both ends, index and slice access,
-`insert`/`remove`, `drain`, `retain`, `extend_from_slice`, `resize`, and the
-fallible `try_*` forms. Element types can be anything, including `Drop` types
-and zero-sized types.
-
-One deliberate deviation from `VecDeque` is `swap_remove_front` and
-`swap_remove_back`: they take an index and return `T`, panicking when the index
-is out of bounds, rather than returning `Option<T>`.
-
-## Byte I/O
-
-With the `bytes` feature, `RingBuf<u8>` implements `Buf` and `BufMut`.
-`chunk()` and `chunk_mut()` always return the whole readable or spare span,
-never a pair of slices.
-
-```rust
-# #[cfg(not(feature = "bytes"))]
-# fn main() {}
-# #[cfg(feature = "bytes")]
-# fn main() {
-use bytes::{Buf, BufMut};
-use libringbuf::RingBuf;
-
-let mut buf = RingBuf::<u8>::with_capacity(4096);
-
-// Produce: write into the single contiguous spare span.
-buf.put_slice(b"GET / HTTP/1.1\r\n\r\n");
-assert_eq!(buf.chunk(), b"GET / HTTP/1.1\r\n\r\n");
-
-// Consume: advancing moves a start index; the bytes stay contiguous.
-buf.advance(b"GET ".len());
-assert_eq!(buf.chunk(), b"/ HTTP/1.1\r\n\r\n");
-# }
-```
-
-`BufMut` is deliberately fixed-capacity: `remaining_mut()` is the spare
-capacity, and `put_*` panics when the buffer is full instead of growing behind
-the caller's back. Reserve explicitly with `reserve` or `try_reserve` before
-writing more.
-
-## Serde
-
-With the `serde` feature, `RingBuf<T>` serializes as a sequence in logical order
-and deserializes from one. Element types only need `Serialize` and
-`Deserialize`.
-
-```rust
-# #[cfg(not(feature = "serde"))]
-# fn main() {}
-# #[cfg(feature = "serde")]
-# fn main() {
-use libringbuf::RingBuf;
-
-let mut buf = RingBuf::new();
-buf.extend_from_slice(&[1u8, 2, 3]);
-let json = serde_json::to_string(&buf).unwrap();
-assert_eq!(json, "[1,2,3]");
-
-let back: RingBuf<u8> = serde_json::from_str(&json).unwrap();
-assert_eq!(back.as_slice(), &[1, 2, 3]);
-# }
-```
-
-A sequence size hint is only a best-effort reservation, clamped before it is
-used, so untrusted input cannot force a huge allocation.
-
-## Mapping with `map`
-
-`map` converts every element and consumes the ring. When the old and new
-element types have the same size and the new type's alignment is supported, the
-mapping is reused in place: capacity and allocation are preserved, and nothing
-moves. Fallible mapping uses the iterator and `Result` adapters.
-
-```rust
-use libringbuf::RingBuf;
-
-// Same-size mapping reuses the existing backing memory.
-let words: RingBuf<u32> = [1, 2, 3].into_iter().collect();
-let signed: RingBuf<i32> = words.map(|word| word as i32);
-assert_eq!(signed.as_slice(), &[1, 2, 3]);
-
-// Fallible mapping: collect into `Result<RingBuf<U>, E>`.
-let values: RingBuf<u32> = [1, 2, 3].into_iter().collect();
-let bytes: Result<RingBuf<u8>, _> = values.into_iter().map(u8::try_from).collect();
-assert_eq!(bytes.unwrap().as_slice(), &[1, 2, 3]);
-```
-
-When the sizes differ but the mirror period is compatible, the same mapping is
-reused and the elements are relocated in place. Otherwise `map` allocates a
-fresh buffer. The full rules are in the `map` documentation.
-
-## API highlights
-
-- Construction and size: `new`, `with_capacity`, `try_with_capacity`, `len`,
-  `capacity`, `is_empty`, `is_full`.
-- Both ends: `push_back`, `push_front`, `pop_front`, `pop_back`, `front`,
-  `back`, the `_mut` forms, and the fallible `try_*` and `*_within_capacity`
-  variants.
-- Bulk and sequence operations: `extend_from_slice`, `insert`, `remove`,
-  `swap_remove_front`, `swap_remove_back`, `truncate`, `clear`, `drain`,
-  `retain`, `retain_mut`, `resize`, `resize_with`, `split_off`, `append`.
-- Views and iteration: `as_slice`, `as_mut_slice`, `spare_capacity_mut`,
-  `iter`, `iter_mut`, plus `Deref`/`DerefMut` to `[T]` for slice methods.
-- Unsafe publishing: `unsafe set_len` sets the readable length after the caller
-  initializes spare slots. Growing requires those slots to hold initialized `T`
-  values; shrinking does not drop the abandoned elements.
-- Capacity management: `reserve`, `try_reserve`, `reserve_exact`,
-  `try_reserve_exact`, `shrink_to`, `shrink_to_fit`, `capacity_granularity`.
-- Traits: `Clone`, `Debug`, `PartialEq`, `Eq`, `Extend`, `FromIterator`,
-  `IntoIterator`, `Send`, `Sync`, and the optional `bytes` and `serde`
-  integrations.
-
-The complete surface, with examples, is in the generated rustdoc: run
+The full surface, with examples, is in the generated rustdoc: run
 `cargo doc --open`.
 
 ## Capacity, alignment, and ZSTs
@@ -197,18 +98,10 @@ The complete surface, with examples, is in the generated rustdoc: run
   zero-capacity buffer still works.
 - Zero-sized types: a buffer whose element type is zero-sized never allocates,
   even when over-aligned. Its `capacity()` is `usize::MAX`, and it is limited
-  only by the length counter. (`map` from a zero-sized source to a non-zero-sized
-  target still allocates for the destination, which is not zero-sized.)
+  only by the length counter. A `map` from a zero-sized source to a
+  non-zero-sized target still allocates for the destination.
 - Use the `try_*` constructors and reservation methods when allocation failure
   must be handled instead of panicking.
-
-## Threads
-
-`RingBuf<T>` is a single-owner collection, not a concurrent queue. It is `Send`
-and `Sync` when `T` is, so a buffer can be moved between threads and `&RingBuf`
-can be shared for reads, but mutation requires `&mut RingBuf<T>`. There are no
-split producer/consumer handles and no lock-free mode; put a lock around the
-buffer if several threads must write to it.
 
 ## Fork is not supported
 
@@ -251,12 +144,12 @@ Licensed under either of [Apache License, Version 2.0][apache] or [MIT
 license][mit], at your option. The full texts are in `LICENSE-APACHE` and
 `LICENSE-MIT`.
 
-## Design
+## Developer documentation
 
-This README is the user guide. The design rationale, invariants, safety
-argument, and platform notes live in
-`docs/superpowers/specs/2026-10-24-generic-ring-buffer-design.md` in this
-repository.
+This README and the generated rustdoc are the user-facing documentation. The
+design and implementation plans under `docs/superpowers/` are developer notes
+for people modifying this crate, not part of the public API. They may change
+without notice, so users should not rely on them.
 
 [apache]: https://www.apache.org/licenses/LICENSE-2.0
 [mit]: https://opensource.org/licenses/MIT
