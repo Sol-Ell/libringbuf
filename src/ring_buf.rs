@@ -156,8 +156,10 @@ impl<T> RingBuf<T> {
         // whole span `start .. start + len` inside it (a span crossing `cap`
         // is covered by the second, aliasing view). Every element in the span
         // is initialized; spare slots are only ever exposed as
-        // `MaybeUninit`. For a zero-capacity or zero-sized buffer the dangling
-        // base is non-null and properly aligned for `T`, and the span is empty.
+        // `MaybeUninit`. A zero-capacity buffer has `len == 0`, and a
+        // zero-sized element occupies no bytes, so for both the dangling base
+        // (non-null and properly aligned for `T`) still satisfies
+        // `from_raw_parts` even when a zero-sized buffer has `len > 0`.
         unsafe { slice::from_raw_parts(self.mapping.as_ptr().add(self.start), self.len) }
     }
 
@@ -169,8 +171,11 @@ impl<T> RingBuf<T> {
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         self.assert_process();
         // SAFETY: as in `as_slice`, the span lies entirely inside the live
-        // mirrored mapping and is initialized. `&mut self` guarantees this is
-        // the only live reference to those elements.
+        // mirrored mapping and is initialized. A zero-capacity buffer has
+        // `len == 0`, and a zero-sized element occupies no bytes, so a
+        // nonzero-length ZST slice over the dangling, aligned base references
+        // no memory. `&mut self` guarantees this is the only live reference to
+        // those elements.
         unsafe { slice::from_raw_parts_mut(self.mapping.as_ptr().add(self.start), self.len) }
     }
 

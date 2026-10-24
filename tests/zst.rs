@@ -45,6 +45,9 @@ fn zst_push_pop_truncate_and_drop_counts() {
 #[test]
 fn zst_set_len_growth_on_an_inhabited_type() {
     let mut b = RingBuf::<Zst>::new();
+    // SAFETY: `3` is at most the capacity (`usize::MAX`), and `Zst` is
+    // inhabited, so the newly published zero-sized elements have no
+    // initialization obligation.
     unsafe { b.set_len(3) };
     assert_eq!(b.len(), 3);
     drop(b.pop_front());
