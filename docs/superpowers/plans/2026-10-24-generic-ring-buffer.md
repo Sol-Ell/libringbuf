@@ -1534,7 +1534,7 @@ git commit -m "feat: add collection trait impls and generic iterators"
 ### Task 7: Optional `bytes` integration
 
 **Files:**
-- Modify: `Cargo.toml`, `src/lib.rs`, `src/buf.rs`, `.github/workflows/ci.yml`
+- Modify: `Cargo.toml`, `src/lib.rs`, `src/buf.rs`
 - Modify: `benches/ring_buf.rs`, `tests/model.rs` if they still import `bytes`
 
 **Interfaces:**

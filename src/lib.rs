@@ -6,6 +6,7 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(feature = "bytes")]
 mod buf;
 mod drain;
 mod error;

@@ -58,7 +58,7 @@ unsafe impl bytes::BufMut for RingBuf<u8> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bytes"))]
 mod tests {
     use crate::RingBuf;
     use bytes::{Buf, BufMut};

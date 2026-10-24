@@ -10,8 +10,12 @@ keywords = ["ring-buffer", "mmap", "zero-copy", "buffer"]
 categories = ["memory-management", "network-programming"]
 include = ["src/**/*", "Cargo.toml", "README.md", "LICENSE-*", "benches/**/*", "examples/**/*"]
 
+[features]
+default = []
+bytes = ["dep:bytes"]
+
 [dependencies]
-bytes = { version = "1.12", default-features = false }
+bytes = { version = "1.12", optional = true, default-features = false }
 
 [dev-dependencies]
 criterion = "0.7"
@@ -31,3 +35,4 @@ windows-sys = { version = "0.61", features = [
 [[bench]]
 name = "ring_buf"
 harness = false
+required-features = ["bytes"]
