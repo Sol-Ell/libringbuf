@@ -187,6 +187,59 @@ fn retain_in_the_middle_of_a_wrapped_ring_preserves_order() {
     assert_eq!(b.len(), 4);
 }
 
+#[test]
+fn retain_recovers_from_a_panicking_predicate_on_a_wrapped_ring() {
+    let g = RingBuf::<u8>::capacity_granularity();
+    let mut b = RingBuf::with_capacity(g);
+    b.extend_from_slice(&vec![0u8; g]);
+    for _ in 0..g / 2 {
+        b.pop_front();
+    }
+    b.extend_from_slice(&vec![1u8; g / 2]); // the live span now wraps
+    // Distinct values in logical order make a reordering bug visible.
+    for (i, value) in b.iter_mut().enumerate() {
+        *value = (i % 251) as u8;
+    }
+    let before: Vec<u8> = b.as_slice().to_vec();
+    let stop = g / 2 + 3;
+
+    let mut index = 0;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        b.retain(|_| {
+            let current = index;
+            index += 1;
+            if current == stop {
+                panic!("stop");
+            }
+            current % 3 == 0
+        });
+    }));
+    assert!(result.is_err());
+
+    // Rejected elements before `stop` were dropped; the earlier survivors, the
+    // element being examined, and the unprocessed tail remain in order.
+    let expected: Vec<u8> = before
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &value)| {
+            if i < stop {
+                (i % 3 == 0).then_some(value)
+            } else {
+                Some(value)
+            }
+        })
+        .collect();
+    assert_eq!(b.as_slice(), &expected[..]);
+    assert_eq!(b.len(), expected.len());
+
+    // The recovered wrapped span still accepts pushes without clobbering a
+    // survivor, and remains contiguous.
+    b.push_back(0xAA);
+    assert_eq!(b.len(), expected.len() + 1);
+    assert_eq!(b.back(), Some(&0xAA));
+    assert_eq!(&b.as_slice()[..expected.len()], &expected[..]);
+}
+
 struct PanicOnDrop(u8, Arc<AtomicUsize>, bool);
 
 impl Drop for PanicOnDrop {

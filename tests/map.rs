@@ -463,6 +463,32 @@ fn zst_maps_reuse_when_possible_and_allocate_otherwise() {
 #[repr(align(65536))]
 struct UBig([u8; 65536]);
 
+/// An over-aligned zero-sized type: a ZST never allocates, so its alignment
+/// must never trigger the allocation-failure panic.
+#[allow(dead_code)] // only the alignment of this type is observed
+#[repr(align(65536))]
+struct ZBig;
+
+#[test]
+fn over_aligned_zst_targets_map_without_panicking() {
+    // Non-empty mapped source -> over-aligned ZST target. The fallback only
+    // counts elements, so unlike a non-ZST over-aligned target it cannot panic.
+    let mut b = RingBuf::<u8>::new();
+    b.extend_from_slice(&[1, 2, 3]);
+    let out = b.map(|_| ZBig);
+    assert_eq!(out.len(), 3);
+    assert_eq!(out.capacity(), usize::MAX);
+
+    // Over-aligned ZST source -> non-ZST target. The ZST side never allocates;
+    // only the destination does, and the count is preserved.
+    let mut z = RingBuf::<ZBig>::new();
+    // SAFETY: `2` is at most the `usize::MAX` capacity, and `ZBig` is
+    // inhabited, so publishing two zero-sized values needs no initialization.
+    unsafe { z.set_len(2) };
+    let out: RingBuf<u8> = z.map(|_| 5);
+    assert_eq!(out.as_slice(), &[5, 5]);
+}
+
 #[test]
 fn over_aligned_u_falls_back_or_panics() {
     let g = RingBuf::<[u8; 65536]>::capacity_granularity();

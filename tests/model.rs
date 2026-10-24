@@ -1,4 +1,4 @@
-//! Differential model tests: `ByteRingBuf` against `std::collections::VecDeque<u8>`.
+//! Differential model tests: `RingBuf<u8>` against `std::collections::VecDeque<u8>`.
 //!
 //! `randomized_against_vecdeque` drives 20,000 deterministic PRNG operations
 //! against the same operation sequence on a `VecDeque<u8>` and checks the
@@ -10,16 +10,16 @@
 //!
 //! `every_reachable_start_len_boundary` walks the wrap boundary shapes
 //! (`len == 0`, `len == cap`, `start + len == cap`, `start + len > cap`) through
-//! the raw span API and verifies that the readable and writable spans are
-//! contiguous, correct, and disjoint.
+//! `spare_capacity_mut`/`set_len` and `pop_front`, and verifies that the
+//! readable and spare spans are contiguous, correct, and disjoint.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use libringbuf::RingBuf;
 
-/// The model tests exercise the byte specialization of the generic buffer.
-type ByteRingBuf = RingBuf<u8>;
+/// The `u8` buffer used by the byte model.
+type U8RingBuf = RingBuf<u8>;
 
 /// Deterministic xorshift64 PRNG (the test must not depend on `rand`).
 struct Rng(u64);
@@ -61,7 +61,7 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 fn failure_context(
     step: usize,
     op: &str,
-    buf: &ByteRingBuf,
+    buf: &U8RingBuf,
     model: &VecDeque<u8>,
     history: &VecDeque<String>,
 ) -> String {
@@ -114,9 +114,9 @@ fn guarded<T>(
     step: usize,
     op: &str,
     history: &mut VecDeque<String>,
-    buf: &mut ByteRingBuf,
+    buf: &mut U8RingBuf,
     model: &mut VecDeque<u8>,
-    body: impl FnOnce(&mut ByteRingBuf, &mut VecDeque<u8>) -> T,
+    body: impl FnOnce(&mut U8RingBuf, &mut VecDeque<u8>) -> T,
 ) -> T {
     history.push_back(format!(
         "step {step}: {op} [before: len = {}, capacity = {}]",
@@ -142,7 +142,7 @@ fn guarded<T>(
 fn check_state(
     step: usize,
     op: &str,
-    buf: &ByteRingBuf,
+    buf: &U8RingBuf,
     model: &VecDeque<u8>,
     history: &VecDeque<String>,
     granularity: usize,
@@ -233,7 +233,7 @@ fn check_state(
 fn check_capacity_floor(
     step: usize,
     op: &str,
-    buf: &ByteRingBuf,
+    buf: &U8RingBuf,
     model: &VecDeque<u8>,
     history: &VecDeque<String>,
     floor: usize,
@@ -268,14 +268,14 @@ fn assert_contents_eq(actual: &[u8], expected: &[u8], context: &str) {
 
 #[test]
 fn randomized_against_vecdeque() {
-    let g = ByteRingBuf::capacity_granularity();
+    let g = U8RingBuf::capacity_granularity();
     assert!(
         g > 0 && g.is_power_of_two(),
         "invalid capacity granularity {g}"
     );
 
     let mut rng = Rng(SEED);
-    let mut buf = ByteRingBuf::with_capacity(2 * g);
+    let mut buf = U8RingBuf::with_capacity(2 * g);
     assert!(
         buf.capacity() >= 2 * g,
         "initial capacity {} is below the requested {}",
@@ -886,7 +886,7 @@ fn randomized_against_vecdeque() {
 
 #[test]
 fn every_reachable_start_len_boundary() {
-    let g = ByteRingBuf::capacity_granularity();
+    let g = U8RingBuf::capacity_granularity();
     assert!(
         g > 0 && g.is_power_of_two(),
         "invalid capacity granularity {g}"
@@ -909,7 +909,7 @@ fn every_reachable_start_len_boundary() {
                 "invalid sweep point: start = {start}, len = {len}, cap = {cap}",
             );
 
-            let mut b = ByteRingBuf::with_capacity(cap);
+            let mut b = U8RingBuf::with_capacity(cap);
             assert_eq!(b.capacity(), cap, "with_capacity({cap}) rounded down");
             for (i, slot) in b.spare_capacity_mut().iter_mut().enumerate() {
                 slot.write(pat(i));
@@ -938,19 +938,19 @@ fn every_reachable_start_len_boundary() {
             }
 
             assert_eq!(b.len(), len, "start = {start}, len = {len}");
-            // `consume` moves the start when shortening; derive the resulting
-            // start from the public contract. When the target still fits, the
-            // readable region ends exactly at the end of the buffer; when it
-            // does not, the extra bytes are committed after the current end
-            // and the requested start survives.
+            // `pop_front` advances the start when shortening, while `set_len`
+            // growth keeps it. Derive the resulting start from those public
+            // contracts. When the target length exceeds the current one, the
+            // initial fill already initialized the newly published suffix and
+            // the requested start survives.
             let final_start = if len > current {
                 start
             } else {
-                (cap - len) % cap
+                (start + (current - len)) % cap
             };
             // The initial fill wrote `pat(physical_index)` everywhere, and
-            // neither consume nor commit writes data, so the readable bytes
-            // must be the physical pattern starting at the final start.
+            // neither `pop_front` nor `set_len` writes data, so the readable
+            // bytes must be the physical pattern starting at the final start.
             let expected: Vec<u8> = (0..len).map(|i| pat((final_start + i) % cap)).collect();
             let before: Vec<u8> = b.as_slice().to_vec();
             assert_contents_eq(
@@ -970,7 +970,7 @@ fn every_reachable_start_len_boundary() {
                 b.as_slice(),
                 &before,
                 &format!(
-                    "readable/writable overlap at start = {start}, len = {len}, final_start = {final_start}",
+                    "readable/spare overlap at start = {start}, len = {len}, final_start = {final_start}",
                 ),
             );
 
@@ -994,7 +994,7 @@ fn every_reachable_start_len_boundary() {
             );
             if let Some(index) = b.as_slice()[len..].iter().position(|&byte| byte != 0xEE) {
                 panic!(
-                    "committed writable byte at logical index {} is {:#04x}, expected 0xee \
+                    "published spare byte at logical index {} is {:#04x}, expected 0xee \
                      (start = {start}, len = {len}, final_start = {final_start})",
                     len + index,
                     b.as_slice()[len + index],

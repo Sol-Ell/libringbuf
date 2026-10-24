@@ -1,9 +1,12 @@
-//! Criterion benchmarks for the ring buffer's read path.
+//! Criterion benchmarks for the ring buffer's read and write paths.
 //!
-//! The benchmarks use only the public API and [`std::hint::black_box`]. Every
-//! capacity is derived from [`RingBuf::<u8>::capacity_granularity`], so the
-//! same binary measures the natural allocation unit on Unix (typically 4 KiB
-//! pages) and Windows (64 KiB allocation granularity).
+//! The byte-oriented groups derive their capacities from
+//! [`RingBuf::<u8>::capacity_granularity`], so the same binary measures the
+//! natural allocation unit on Unix (typically 4 KiB pages) and Windows (64 KiB
+//! allocation granularity). The `generic_struct` group instead takes its
+//! element capacity from `RingBuf::<Item>::with_capacity`, whose 24-byte
+//! element stride rounds the requested byte footprint up to a multiple of the
+//! same granularity.
 //!
 //! The `*_comparison` groups measure the same workloads against
 //! `VecDeque<u8>`, `BytesMut`, and (for the wrapped-scan case) a copy-to-front
@@ -11,8 +14,10 @@
 //! `generic_struct` group repeats the push/pop and contiguous-slice workloads
 //! with a 24-byte payload against `VecDeque<Item>`.
 //!
-//! Run the full suite with `cargo bench`, or one quick pass with
-//! `cargo bench --bench ring_buf -- --quick`.
+//! This bench requires the `bytes` feature (see `[[bench]]` in `Cargo.toml`),
+//! so run it with `cargo bench --features bytes` (or `--all-features`). Run the
+//! full suite that way, or one quick pass with
+//! `cargo bench --features bytes --bench ring_buf -- --quick`.
 
 use std::collections::VecDeque;
 use std::hint::black_box;
@@ -408,10 +413,13 @@ fn as_slice_checksum_vec_deque(queue: &VecDeque<Item>) -> u8 {
 
 /// Compares the 24-byte generic element path against `VecDeque<Item>`.
 ///
-/// The push/pop workload runs on an empty buffer of the same element capacity
-/// as the queue. The scan workload fills both containers and then wraps them,
-/// so the ring's `as_slice` still returns every pending item as one span while
-/// the queue has to visit `as_slices`.
+/// The byte footprint matches the byte groups, but the element capacity comes
+/// from `RingBuf::<Item>::with_capacity`, so it rounds up to a whole
+/// granularity/24-byte stride instead of the `u8` element count. The push/pop
+/// workload runs on an empty buffer of the same element capacity as the queue.
+/// The scan workload fills both containers and then wraps them, so the ring's
+/// `as_slice` still returns every pending item as one span while the queue has
+/// to visit `as_slices`.
 fn generic_struct(c: &mut Criterion) {
     let gran = RingBuf::<Item>::capacity_granularity();
     // Aim at the same byte footprint as the byte groups; the element capacity

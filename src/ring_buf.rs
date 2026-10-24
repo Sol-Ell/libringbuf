@@ -284,10 +284,11 @@ impl<T> RingBuf<T> {
     pub fn get(&self, index: usize) -> Option<&T> {
         self.assert_process();
         let physical = self.get_index(index)?;
-        // SAFETY: `get_index` returned a physical index inside the live
-        // mirrored mapping whose slot is initialized (it lies in `0..len`).
-        // `&self` makes the shared reference valid for the borrow, and the
-        // element cannot be aliased by `spare_capacity_mut` through a
+        // SAFETY: `get_index` checked `index < len`, so it returned a physical
+        // index in `0..capacity` (the mapping covers a whole period) whose slot
+        // is initialized, because only the first `len` logical slots are
+        // readable. `&self` makes the shared reference valid for the borrow,
+        // and the element cannot be aliased by `spare_capacity_mut` through a
         // simultaneous `&mut self`.
         unsafe { Some(&*self.mapping.as_ptr().add(physical)) }
     }
@@ -397,10 +398,21 @@ impl<T> RingBuf<T> {
     /// buffer is left unchanged and `value` is returned as the error.
     pub fn try_push_back(&mut self, value: T) -> Result<&mut T, T> {
         self.assert_process();
-        if self.is_full() && self.try_reserve(1).is_err() {
-            #[cfg(debug_assertions)]
-            self.debug_assert_invariants();
-            return Err(value);
+        if self.is_full() {
+            if Self::SIZE == 0 {
+                // A ZST buffer is full exactly at `len == usize::MAX`, so
+                // there is no spare capacity to grow into and the length add
+                // would overflow. Report it through the `Result`, as promised,
+                // rather than panicking. Only `unsafe set_len` can get here.
+                #[cfg(debug_assertions)]
+                self.debug_assert_invariants();
+                return Err(value);
+            }
+            if self.try_reserve(1).is_err() {
+                #[cfg(debug_assertions)]
+                self.debug_assert_invariants();
+                return Err(value);
+            }
         }
         let index = self.write_back(value);
         #[cfg(debug_assertions)]
@@ -417,10 +429,19 @@ impl<T> RingBuf<T> {
     /// buffer is left unchanged and `value` is returned as the error.
     pub fn try_push_front(&mut self, value: T) -> Result<&mut T, T> {
         self.assert_process();
-        if self.is_full() && self.try_reserve(1).is_err() {
-            #[cfg(debug_assertions)]
-            self.debug_assert_invariants();
-            return Err(value);
+        if self.is_full() {
+            if Self::SIZE == 0 {
+                // As in `try_push_back`: a full ZST buffer cannot grow and the
+                // length add would overflow.
+                #[cfg(debug_assertions)]
+                self.debug_assert_invariants();
+                return Err(value);
+            }
+            if self.try_reserve(1).is_err() {
+                #[cfg(debug_assertions)]
+                self.debug_assert_invariants();
+                return Err(value);
+            }
         }
         let index = self.write_front(value);
         #[cfg(debug_assertions)]
@@ -1181,6 +1202,11 @@ impl<T> RingBuf<T> {
     ///
     /// This is O(1) but does not preserve the order of the remaining elements.
     ///
+    /// Unlike `VecDeque::swap_remove_front`, which returns `Option<T>`, this
+    /// method returns `T` and panics when `index` is out of bounds. That
+    /// deliberate deviation matches [`remove`](Self::remove) and the rest of
+    /// this buffer's checked-index API.
+    ///
     /// # Panics
     ///
     /// Panics if `index >= len`.
@@ -1218,6 +1244,11 @@ impl<T> RingBuf<T> {
     /// it with the back element.
     ///
     /// This is O(1) but does not preserve the order of the remaining elements.
+    ///
+    /// Unlike `VecDeque::swap_remove_back`, which returns `Option<T>`, this
+    /// method returns `T` and panics when `index` is out of bounds. That
+    /// deliberate deviation matches [`remove`](Self::remove) and the rest of
+    /// this buffer's checked-index API.
     ///
     /// # Panics
     ///
@@ -1364,10 +1395,12 @@ impl<T> RingBuf<T> {
     /// Elements are visited and stored in logical order. `map` chooses one of
     /// three strategies:
     ///
-    /// 1. **Same-size reuse.** If `T` and `U` have the same size and `U` is no
-    ///    more aligned than the platform granularity, the mapping is reused in
-    ///    place. Capacity, start index, and length are preserved and no
-    ///    allocation happens.
+    /// 1. **Same-size reuse.** If `T` and `U` have the same size and either the
+    ///    buffer has zero capacity, `T` is zero-sized, or `U` is no more
+    ///    aligned than the platform granularity, the mapping is reused in
+    ///    place. (A zero-capacity or zero-sized mapping has no mapped base
+    ///    address whose alignment could matter.) Capacity, start index, and
+    ///    length are preserved and no allocation happens.
     /// 2. **Relocation.** If the mirror period `capacity() * size_of::<T>()` is
     ///    a non-zero multiple of `size_of::<U>()`, the elements fit in the
     ///    resulting capacity `period / size_of::<U>()`, and `U`'s alignment is
@@ -1378,10 +1411,12 @@ impl<T> RingBuf<T> {
     ///    `len()` elements is allocated, and the mapped values are pushed into
     ///    it in logical order.
     ///
-    /// Zero-sized types never allocate. A conversion between two zero-sized
-    /// types only changes the element count; a zero-sized/non-zero-sized
-    /// transition uses the fallback (which allocates only for the non-zero
-    /// sized side).
+    /// A zero-sized source or destination never allocates *for the zero-sized
+    /// side*: a conversion between two zero-sized types only changes the
+    /// element count, while a zero-sized/non-zero-sized transition uses the
+    /// fallback, which allocates only for the non-zero-sized destination. In
+    /// particular, a zero-sized source mapped to a non-zero-sized `U` does
+    /// allocate a destination buffer; a zero-sized `U` never does.
     ///
     /// If `f` panics, the converted and unconverted elements are dropped
     /// exactly once and the backing mapping is released. If a destructor also
@@ -1712,7 +1747,7 @@ impl<T> RingBuf<T> {
     /// Zero-capacity and zero-sized buffers own no mapped address space and are
     /// not checked. Release builds compile this check out entirely.
     #[inline]
-    fn assert_process(&self) {
+    pub(crate) fn assert_process(&self) {
         self.mapping.assert_process();
     }
 
@@ -2100,6 +2135,10 @@ unsafe fn drop_span<X>(base: *mut X, start: usize, end: usize) {
 
 impl<T> Drop for RingBuf<T> {
     fn drop(&mut self) {
+        // Debug-only fork guard: never run element destructors over shared
+        // mappings from a different process. Exempt (no mapped memory) for
+        // zero-capacity and zero-sized buffers; release builds compile it out.
+        self.assert_process();
         if self.len == 0 || !needs_drop::<T>() {
             return;
         }
@@ -2653,6 +2692,40 @@ mod tests {
         b.mapping.poison_pid_for_test();
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.as_slice()));
         assert!(got.is_err());
+        // The new `Drop` guard would panic a second time (or abort) if this
+        // deliberately poisoned buffer were dropped normally.
+        std::mem::forget(b);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dropping_a_poisoned_nonempty_buffer_panics() {
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
+        b.push_back(7);
+        assert_eq!(b.len(), 1);
+        b.mapping.poison_pid_for_test();
+        // `drop` must run the debug process check before touching (or
+        // dropping) the elements, even though the buffer is non-empty.
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(b)));
+        assert!(got.is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dropping_a_poisoned_drain_panics() {
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
+        b.push_back(7);
+        let (ptr, front, back) = b.detach_range(0, 1);
+        b.mapping.poison_pid_for_test();
+        let drain = crate::Drain::new(&mut b, ptr, front, back);
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(drain)));
+        assert!(got.is_err());
+        // The drain panicked before dropping its element; restore the pid so
+        // the now-empty buffer can still release its mapping.
+        b.mapping.restore_pid_for_test();
+        drop(b);
     }
 
     #[test]

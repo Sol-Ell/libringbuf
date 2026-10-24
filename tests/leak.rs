@@ -25,14 +25,14 @@ fn maps() -> usize {
 #[test]
 fn repeated_create_drop_does_not_grow_maps_or_fds() {
     use libringbuf::RingBuf;
-    type ByteRingBuf = RingBuf<u8>;
+    type U8RingBuf = RingBuf<u8>;
 
-    let gran = ByteRingBuf::capacity_granularity();
+    let gran = U8RingBuf::capacity_granularity();
     let fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
     let before_maps = maps();
     let before_fds = fds();
     for _ in 0..100 {
-        drop(ByteRingBuf::with_capacity(gran));
+        drop(U8RingBuf::with_capacity(gran));
     }
     let after_maps = maps();
     let after_fds = fds();

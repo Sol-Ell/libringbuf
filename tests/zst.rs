@@ -59,6 +59,63 @@ fn zst_set_len_growth_on_an_inhabited_type() {
 }
 
 #[test]
+fn zst_reserve_and_shrink_are_no_ops() {
+    let mut b: RingBuf<Zst> = RingBuf::new();
+    b.push_back(Zst);
+    b.reserve(1_000_000);
+    b.reserve_exact(1_000_000);
+    b.try_reserve(1_000_000).unwrap();
+    b.try_reserve_exact(1_000_000).unwrap();
+    b.shrink_to(0);
+    b.shrink_to_fit();
+    assert_eq!(b.capacity(), usize::MAX);
+    assert_eq!(b.len(), 1);
+    b.push_front(Zst);
+    assert_eq!(b.len(), 2);
+}
+
+#[test]
+fn zst_spare_capacity_and_set_len_track_counts() {
+    let mut b: RingBuf<Zst> = RingBuf::new();
+    assert_eq!(b.spare_capacity_mut().len(), usize::MAX);
+    assert!(b.as_slice().is_empty());
+
+    for slot in b.spare_capacity_mut().iter_mut().take(3) {
+        slot.write(Zst);
+    }
+    // SAFETY: the loop above initialized three spare slots, and `3` is at most
+    // the `usize::MAX` capacity.
+    unsafe { b.set_len(3) };
+    assert_eq!(b.len(), 3);
+    assert_eq!(b.as_slice().len(), 3);
+    assert_eq!(b.spare_capacity_mut().len(), usize::MAX - 3);
+
+    // SAFETY: shrinking publishes no new slots; the abandoned values leak,
+    // exactly like `Vec::set_len`.
+    unsafe { b.set_len(1) };
+    assert_eq!(b.len(), 1);
+    assert_eq!(b.spare_capacity_mut().len(), usize::MAX - 1);
+    b.clear();
+    assert_eq!(b.len(), 0);
+    assert_eq!(b.spare_capacity_mut().len(), usize::MAX);
+}
+
+#[test]
+fn zst_try_push_at_maximum_length_returns_err() {
+    // Only reachable through `set_len`: a safe ZST buffer grows one element at
+    // a time and can never have `usize::MAX` spare elements to grow into.
+    let mut b: RingBuf<()> = RingBuf::new();
+    // SAFETY: `usize::MAX` is exactly the capacity of a ZST buffer, and `()` is
+    // inhabited, so publishing the whole length has no initialization
+    // obligation. `()` has no destructor, so the buffer can still be dropped.
+    unsafe { b.set_len(usize::MAX) };
+    assert_eq!(b.len(), usize::MAX);
+    assert!(b.try_push_back(()).is_err());
+    assert!(b.try_push_front(()).is_err());
+    assert_eq!(b.len(), usize::MAX);
+}
+
+#[test]
 fn zst_extend_from_slice_owns_every_clone() {
     let src = [Zst, Zst, Zst];
     let mut b = RingBuf::<Zst>::new();

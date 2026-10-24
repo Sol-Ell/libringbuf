@@ -8,8 +8,9 @@ non-zero-sized `T`, byte `i` and byte `i + capacity() * size_of::<T>()` are the
 same physical byte; zero-sized types need no mapping at all. Readable elements
 are always one `&[T]`, and free capacity is always one `&mut [MaybeUninit<T>]`
 (`UninitSlice` through `bytes::BufMut`), even when the logical contents wrap.
-Consuming data moves a start index; it never moves data, and there is no
-copy-to-front fallback.
+Consuming from the front or the back advances an index rather than moving data,
+and there is no copy-to-front fallback; middle operations (a middle `drain`,
+`insert`, `remove`, `retain`) and growth do move elements.
 
 ## Why
 
@@ -72,6 +73,10 @@ The API follows `VecDeque`: push and pop at both ends, index and slice access,
 fallible `try_*` forms. Element types can be anything, including `Drop` types
 and zero-sized types.
 
+One deliberate deviation from `VecDeque` is `swap_remove_front` and
+`swap_remove_back`: they take an index and return `T`, panicking when the index
+is out of bounds, rather than returning `Option<T>`.
+
 ## Byte I/O
 
 With the `bytes` feature, `RingBuf<u8>` implements `Buf` and `BufMut`.
@@ -102,6 +107,32 @@ assert_eq!(buf.chunk(), b"/ HTTP/1.1\r\n\r\n");
 capacity, and `put_*` panics when the buffer is full instead of growing behind
 the caller's back. Reserve explicitly with `reserve` or `try_reserve` before
 writing more.
+
+## Serde
+
+With the `serde` feature, `RingBuf<T>` serializes as a sequence in logical order
+and deserializes from one. Element types only need `Serialize` and
+`Deserialize`.
+
+```rust
+# #[cfg(not(feature = "serde"))]
+# fn main() {}
+# #[cfg(feature = "serde")]
+# fn main() {
+use libringbuf::RingBuf;
+
+let mut buf = RingBuf::new();
+buf.extend_from_slice(&[1u8, 2, 3]);
+let json = serde_json::to_string(&buf).unwrap();
+assert_eq!(json, "[1,2,3]");
+
+let back: RingBuf<u8> = serde_json::from_str(&json).unwrap();
+assert_eq!(back.as_slice(), &[1, 2, 3]);
+# }
+```
+
+A sequence size hint is only a best-effort reservation, clamped before it is
+used, so untrusted input cannot force a huge allocation.
 
 ## Mapping with `map`
 
@@ -164,8 +195,10 @@ The complete surface, with examples, is in the generated rustdoc: run
   reservation fail with `TryReserveError`: `with_capacity`, `reserve`, and the
   other infallible methods panic, while the `try_*` methods return the error. A
   zero-capacity buffer still works.
-- Zero-sized types never allocate, even when over-aligned. `capacity()` is
-  `usize::MAX`, and a ZST buffer is limited only by the length counter.
+- Zero-sized types: a buffer whose element type is zero-sized never allocates,
+  even when over-aligned. Its `capacity()` is `usize::MAX`, and it is limited
+  only by the length counter. (`map` from a zero-sized source to a non-zero-sized
+  target still allocates for the destination, which is not zero-sized.)
 - Use the `try_*` constructors and reservation methods when allocation failure
   must be handled instead of panicking.
 

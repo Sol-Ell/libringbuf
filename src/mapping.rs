@@ -108,13 +108,31 @@ impl<T> Mapping<T> {
     /// `self.cap * size_of::<T>()`; zero-capacity and zero-sized mappings use a
     /// dangling, properly aligned pointer instead.
     ///
+    /// A cast cannot change zero-sizedness: the two types must both be
+    /// zero-sized or both be non-zero-sized. A zero-sized cast must also keep
+    /// the same element capacity, because there is no byte length or base
+    /// address to compare.
+    ///
     /// # Panics
     ///
-    /// Panics if the byte length of the reservation would change and neither
-    /// type is zero-sized. That means a caller computed a capacity for the
-    /// wrong element size; reusing the mapping would unmap the wrong length.
+    /// Panics if the cast would change zero-sizedness, if a zero-sized cast
+    /// changes the element capacity, or if the byte length of a non-zero-sized
+    /// reservation would change. Any of those means a caller computed a
+    /// capacity for the wrong element size; reusing the mapping would leak or
+    /// unmap the wrong length.
     pub(crate) fn cast_with_cap<U>(self, cap: usize) -> Mapping<U> {
-        if size_of::<T>() != 0 && size_of::<U>() != 0 {
+        let t_zst = size_of::<T>() == 0;
+        let u_zst = size_of::<U>() == 0;
+        assert_eq!(
+            t_zst, u_zst,
+            "an in-place cast must preserve zero-sizedness"
+        );
+        if u_zst {
+            assert_eq!(
+                cap, self.cap,
+                "a zero-sized cast must keep the element capacity"
+            );
+        } else {
             assert_eq!(
                 cap * size_of::<U>(),
                 self.cap * size_of::<T>(),
@@ -140,6 +158,13 @@ impl<T> Mapping<T> {
     #[cfg(all(test, debug_assertions))]
     pub(crate) fn poison_pid_for_test(&mut self) {
         self.pid = crate::os::current_pid().wrapping_add(1);
+    }
+
+    /// Restores the recorded pid after [`Self::poison_pid_for_test`], so a test
+    /// can drop the mapping without triggering the debug assertion again.
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn restore_pid_for_test(&mut self) {
+        self.pid = crate::os::current_pid();
     }
 }
 
@@ -222,6 +247,24 @@ mod tests {
         assert!(Mapping::<u8>::new(0).is_err());
         let g = granularity().unwrap();
         assert!(Mapping::<u8>::new(g + 1).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "must preserve zero-sizedness")]
+    fn cast_with_cap_rejects_a_zst_to_non_zst_cast() {
+        let _ = Mapping::<Zst>::empty().cast_with_cap::<u64>(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "must preserve zero-sizedness")]
+    fn cast_with_cap_rejects_a_non_zst_to_zst_cast() {
+        let _ = Mapping::<u64>::empty().cast_with_cap::<Zst>(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "must keep the element capacity")]
+    fn cast_with_cap_rejects_a_zst_capacity_change() {
+        let _ = Mapping::<Zst>::empty().cast_with_cap::<Zst>(0);
     }
 
     #[cfg(debug_assertions)]

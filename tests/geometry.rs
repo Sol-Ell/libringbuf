@@ -42,6 +42,10 @@ struct Three([u8; 3]);
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TwentyFour([u8; 24]);
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NineThousand([u8; 9000]);
+
 #[test]
 fn rounds_to_lcm_of_granularity_and_element_size() {
     check::<u8>(1);
@@ -51,6 +55,19 @@ fn rounds_to_lcm_of_granularity_and_element_size() {
     check::<TwentyFour>(1);
     check::<TwentyFour>(513);
     check::<[u8; 8192]>(1);
+}
+
+#[test]
+fn accepts_a_9000_byte_element_when_alignment_allows() {
+    // `[u8; 9000]` has alignment 1, so this exercises the capacity arithmetic
+    // for a type much larger than the granularity: one element rounds up to
+    // `lcm(granularity, 9000)` bytes.
+    let g = RingBuf::<NineThousand>::capacity_granularity();
+    assert!(align_of::<NineThousand>() <= g);
+    check::<NineThousand>(1);
+    let b = RingBuf::<NineThousand>::with_capacity(1);
+    assert_eq!(b.capacity() * 9000, lcm(g, 9000));
+    assert_eq!(b.capacity(), lcm(g, 9000) / 9000);
 }
 
 #[repr(align(65536))]
