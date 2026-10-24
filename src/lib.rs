@@ -14,4 +14,4 @@ mod ring_buf;
 
 pub use error::TryReserveError;
 pub use into_iter::IntoIter;
-pub use ring_buf::RingBuf;
+pub use ring_buf::ByteRingBuf;

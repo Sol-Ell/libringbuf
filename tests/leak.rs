@@ -1,6 +1,6 @@
 //! Linux mapping-leak check.
 //!
-//! Every non-empty `RingBuf` reserves a `2 * capacity` virtual mapping. Creating
+//! Every non-empty `ByteRingBuf` reserves a `2 * capacity` virtual mapping. Creating
 //! and dropping many buffers must release those mappings, so the number of lines
 //! in `/proc/self/maps` must stay flat instead of growing with the number of
 //! buffers. The tolerance of four lines absorbs unrelated VMA churn (for
@@ -12,8 +12,8 @@
 #[cfg(target_os = "linux")]
 #[test]
 fn repeated_create_drop_does_not_grow_maps_or_fds() {
-    use libringbuf::RingBuf;
-    let gran = RingBuf::capacity_granularity();
+    use libringbuf::ByteRingBuf;
+    let gran = ByteRingBuf::capacity_granularity();
     let maps = || {
         std::fs::read_to_string("/proc/self/maps")
             .unwrap()
@@ -24,7 +24,7 @@ fn repeated_create_drop_does_not_grow_maps_or_fds() {
     let before_maps = maps();
     let before_fds = fds();
     for _ in 0..100 {
-        drop(RingBuf::with_capacity(gran));
+        drop(ByteRingBuf::with_capacity(gran));
     }
     let after_maps = maps();
     let after_fds = fds();

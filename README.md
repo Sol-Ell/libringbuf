@@ -2,14 +2,14 @@
 
 A mirrored ("magic") ring buffer for zero-copy byte I/O.
 
-`RingBuf` maps one region of physical memory twice, back to back. Virtual byte
+`ByteRingBuf` maps one region of physical memory twice, back to back. Virtual byte
 `i` and virtual byte `i + capacity` are the same physical byte, so all pending
 bytes are always one contiguous `&[u8]`, and all spare bytes are always one
 contiguous `&mut [u8]` — even when the logical message wraps. Consuming bytes
 moves a start index; it never moves a message.
 
 This is a single-owner byte collection with the familiar `VecDeque<u8>`
-operations. It is not a generic `RingBuf<T>`, a lock-free queue, or an IPC
+operations. It is not a generic `ByteRingBuf<T>`, a lock-free queue, or an IPC
 object.
 
 ## Why
@@ -39,10 +39,10 @@ each other even though both lie inside the same `2 * cap` virtual reservation.
 ## Fill, commit, and consume
 
 ```rust
-use libringbuf::RingBuf;
+use libringbuf::ByteRingBuf;
 use std::io::Read;
 
-let mut buf = RingBuf::with_capacity(8192);
+let mut buf = ByteRingBuf::with_capacity(8192);
 let mut src = std::io::Cursor::new(b"GET / HTTP/1.1\r\n\r\n");
 while !buf.is_full() {
     let n = src.read(buf.writable()).unwrap();
@@ -116,7 +116,7 @@ The collection face mirrors `VecDeque<u8>`:
 It implements `Deref`/`DerefMut` to `[u8]` (so indexing and slice methods work
 directly), `Clone`, `Debug`, `PartialEq`, `Eq`, `Extend`, `FromIterator`,
 `IntoIterator`, and `bytes::Buf`/`bytes::BufMut`. Moving a buffer to another
-thread and sharing `&RingBuf` are sound; mutation requires `&mut RingBuf`.
+thread and sharing `&ByteRingBuf` are sound; mutation requires `&mut ByteRingBuf`.
 
 ## `bytes` integration
 
@@ -142,7 +142,7 @@ the operating system and cached after the first call:
   effective capacity floor on Windows.
 
 Requests are rounded up, so `with_capacity(1)` allocates one granularity unit,
-not one byte. `RingBuf::capacity_granularity()` returns the value.
+not one byte. `ByteRingBuf::capacity_granularity()` returns the value.
 
 The Windows backing object is a pagefile-backed section created with the default
 `SEC_COMMIT` behavior, which commits the whole backing range rather than only
@@ -185,7 +185,7 @@ crates: `bytes` with default features disabled, `libc` on Unix, and
 
 ## Fork is not supported
 
-A `RingBuf` must be created and used in the process that owns it.
+A `ByteRingBuf` must be created and used in the process that owns it.
 
 The backing memory is mapped `MAP_SHARED` on Unix (or as views of a
 pagefile-backed section on Windows). After `fork()` without `exec()`, a child

@@ -4,7 +4,7 @@
 
 **Goal:** Build a byte-only, `VecDeque<u8>`-shaped ring buffer whose backing memory is mapped twice, so `as_slice()` and `writable()` are always one contiguous span and consuming bytes never memmoves a message.
 
-**Architecture:** A private `Mapping` owns a 2×capacity virtual reservation and maps one pagefile/shm/memfd-backed object into both halves. `RingBuf` keeps `start`, `len`, and `capacity` and computes every span from the mirrored pointer. Capacity grows/shrinks by allocating a fresh mapping and copying readable bytes once. Linux, macOS/BSD, and Windows get thin `Mapping` backends; the public API is identical.
+**Architecture:** A private `Mapping` owns a 2×capacity virtual reservation and maps one pagefile/shm/memfd-backed object into both halves. `ByteRingBuf` keeps `start`, `len`, and `capacity` and computes every span from the mirrored pointer. Capacity grows/shrinks by allocating a fresh mapping and copying readable bytes once. Linux, macOS/BSD, and Windows get thin `Mapping` backends; the public API is identical.
 
 **Tech Stack:** Rust 2024 (MSRV 1.85, stable), `no_std` core, `bytes` 1.12 (`default-features = false`), `libc` 0.2, `windows-sys` 0.61, `criterion` 0.8 (dev), Docker Compose, GitHub Actions.
 
@@ -16,14 +16,14 @@
 - `#![no_std]` core; `#[cfg(test)] extern crate std;`. Error types implement `core::error::Error`.
 - Dependencies: `bytes = { version = "1.12", default-features = false }`, `libc = { version = "0.2", default-features = false }`; Windows-only `windows-sys = "0.61"` with `Win32_Foundation`, `Win32_System_Memory`, `Win32_System_SystemInformation`, `Win32_System_LibraryLoader`, `Win32_System_Threading`. Remove `num` and the old `std` feature.
 - Platform matrix: Linux/Android (`memfd_create` + `mmap` ×2), macOS/BSD (`shm_open` + `mmap` ×2), Windows 10 1803+/Server 2016+ (pagefile section + `VirtualAlloc2`/`MapViewOfFile3` placeholders). Unsupported targets get a clear `compile_error!`.
-- Capacity is always `0` or a multiple of the OS granularity: `sysconf(_SC_PAGESIZE)` on Unix, `GetSystemInfo().dwAllocationGranularity` on Windows. Never hardcode 4096 or 64 KiB; tests call `RingBuf::capacity_granularity()`.
+- Capacity is always `0` or a multiple of the OS granularity: `sysconf(_SC_PAGESIZE)` on Unix, `GetSystemInfo().dwAllocationGranularity` on Windows. Never hardcode 4096 or 64 KiB; tests call `ByteRingBuf::capacity_granularity()`.
 - All mapped bytes are kernel-zeroed and stay initialized. No `MaybeUninit` tracking.
 - `Buf`/`BufMut` are fixed-capacity: `remaining_mut() == capacity - len`; `chunk_mut()` is empty iff full; `advance_mut` panics past `remaining_mut`; no implicit growth.
 - `try_*` methods may allocate/grow; any name containing `_within_capacity` never allocates and never changes capacity. `try_push_*` returns `Err(value)`.
 - Fork is unsupported: buffers must be created in the process that uses them. Debug builds store the creating pid and `debug_assert!` it on data access; release builds have no per-op check. Do not add atfork/epoch/clone machinery.
 - Windows proof is compile-check + native CI only; Linux is runtime-tested here. Docker covers Linux glibc/musl/valgrind; macOS and Win32 run on native CI. The Docker socket is unavailable in this workspace.
 - Commit after every task. Never commit `target/`.
-- Keep the names `libringbuf` and `RingBuf`.
+- Keep the names `libringbuf` and `ByteRingBuf`.
 - Every public item gets a doc comment when it is added (`#![warn(missing_docs)]` is active, and Task 13 runs clippy with `-D warnings`). Public unsafe impls follow the trait's safety contract.
 
 ## Review Focus
@@ -48,7 +48,7 @@ src/os/unix/mod.rs      reservation + double mmap + debug pid; Unix tests
 src/os/unix/memfd.rs    Linux/Android backing object
 src/os/unix/shm.rs      macOS/BSD backing object
 src/os/windows.rs       pagefile section + placeholder views
-src/ring_buf.rs         RingBuf state, spans, capacity, queue ops, collection impls
+src/ring_buf.rs         ByteRingBuf state, spans, capacity, queue ops, collection impls
 src/into_iter.rs        owned IntoIter
 src/buf.rs              bytes::{Buf, BufMut} impls
 tests/model.rs          randomized differential test vs VecDeque<u8>
@@ -348,7 +348,7 @@ pub(crate) use windows::{current_pid, granularity, Mapping};
 - Store `pid = current_pid()` in debug builds.
 - `current_pid()` is used only in debug builds; mark it `#[allow(dead_code)]` (or gate it) so release builds stay warning-free.
 - `Drop` does `munmap(base, 2*cap)`; ignore the result.
-- `assert_process` (`debug_assertions` only) compares `pid` to `current_pid()` and panics with: `"RingBuf memory is being used in a different process; buffers are not fork-safe. Create the buffer after fork."`.
+- `assert_process` (`debug_assertions` only) compares `pid` to `current_pid()` and panics with: `"ByteRingBuf memory is being used in a different process; buffers are not fork-safe. Create the buffer after fork."`.
 - `poison_pid_for_test` sets `pid = current_pid().wrapping_add(1)`.
 
 `src/os/unix/memfd.rs`:
@@ -446,7 +446,7 @@ mod tests {
 
 - `granularity()`: `GetSystemInfo` once (cache in `AtomicUsize`), return `dwAllocationGranularity as usize`; reject non-power-of-two.
 - `current_pid()`: `GetCurrentProcessId() as u32`; used only in debug builds, so mark it `#[allow(dead_code)]` (or gate it).
-- `Mapping { base: NonNull<u8>, cap: usize, #[cfg(debug_assertions)] pid: u32 }`; view 2 is `base.add(cap)`. Provide the same `len`, `assert_process`, and `#[cfg(all(test, debug_assertions))] poison_pid_for_test` surface as Task 2 so the shared `RingBuf` debug test compiles on Windows.
+- `Mapping { base: NonNull<u8>, cap: usize, #[cfg(debug_assertions)] pid: u32 }`; view 2 is `base.add(cap)`. Provide the same `len`, `assert_process`, and `#[cfg(all(test, debug_assertions))] poison_pid_for_test` surface as Task 2 so the shared `ByteRingBuf` debug test compiles on Windows.
 - Resolve `VirtualAlloc2` and `MapViewOfFile3` at runtime with `GetModuleHandleW` + `GetProcAddress` on `kernelbase.dll`. If either is missing, return `AllocError::unsupported()` from `Mapping::new` (which becomes `TryReserveError::Unsupported`). No static import of those two functions. If `windows-sys` does not expose the declaration, define the `extern "system"` function-pointer type locally; keep `CreateFileMappingW`/`VirtualFree`/`UnmapViewOfFileEx` from `windows-sys`.
 - Setup, exactly as the spec:
   1. `CreateFileMappingW(INVALID_HANDLE_VALUE, null, PAGE_READWRITE, (cap >> 32) as u32, cap as u32, null)`.
@@ -477,16 +477,16 @@ git commit -m "feat: add Windows placeholder mapping backend"
 
 ---
 
-### Task 4: `RingBuf` storage, spans, and capacity management
+### Task 4: `ByteRingBuf` storage, spans, and capacity management
 
 **Files:**
 - Create: `src/ring_buf.rs`
-- Modify: `src/lib.rs` (add `mod ring_buf; pub use ring_buf::RingBuf;`)
+- Modify: `src/lib.rs` (add `mod ring_buf; pub use ring_buf::ByteRingBuf;`)
 - Test: `src/ring_buf.rs` (`#[cfg(test)] mod tests`)
 
 **Interfaces:**
 - Consumes: `Mapping`, `granularity`, `TryReserveError`, `AllocError`.
-- Produces the `RingBuf` type and these methods (exact signatures):
+- Produces the `ByteRingBuf` type and these methods (exact signatures):
   - `pub fn new() -> Self`
   - `pub fn with_capacity(capacity: usize) -> Self`
   - `pub fn try_with_capacity(capacity: usize) -> Result<Self, TryReserveError>`
@@ -496,7 +496,7 @@ git commit -m "feat: add Windows placeholder mapping backend"
   - `pub fn as_slice(&self) -> &[u8]`, `as_mut_slice(&mut self) -> &mut [u8]`
   - `pub fn writable(&mut self) -> &mut [u8]`, `pub fn commit(&mut self, n: usize)`, `pub fn consume(&mut self, n: usize)`
   - `pub fn reserve(&mut self, additional: usize)`, `try_reserve`, `reserve_exact`, `try_reserve_exact`, `shrink_to(&mut self, min_capacity: usize)`, `shrink_to_fit`
-  - `unsafe impl Send for RingBuf {}` and `unsafe impl Sync for RingBuf {}` (unique ownership; `&self` only reads).
+  - `unsafe impl Send for ByteRingBuf {}` and `unsafe impl Sync for ByteRingBuf {}` (unique ownership; `&self` only reads).
   - Private: `assert_process`, `write_index`, `grow_to`, `copy_readable_to`, `round_up`, `MAX_CAPACITY`.
 - Queue/accessor methods (`push_*`, `pop_*`, `front`/`back`/`get`, `truncate`, `clear`, `extend_from_slice`, iterators, traits) come in Tasks 5–7; this task's tests only use spans and capacity.
 
@@ -507,7 +507,7 @@ Add tests covering:
 ```rust
 #[test]
 fn new_is_empty_with_no_mapping() {
-    let b = RingBuf::new();
+    let b = ByteRingBuf::new();
     assert_eq!((b.len(), b.capacity()), (0, 0));
     assert!(b.is_empty());
     assert!(b.as_slice().is_empty());
@@ -515,28 +515,28 @@ fn new_is_empty_with_no_mapping() {
 
 #[test]
 fn with_capacity_rounds_to_granularity() {
-    let g = RingBuf::capacity_granularity();
-    let b = RingBuf::with_capacity(1);
+    let g = ByteRingBuf::capacity_granularity();
+    let b = ByteRingBuf::with_capacity(1);
     assert_eq!(b.capacity(), g);
     assert_eq!(b.capacity() % g, 0);
-    assert_eq!(RingBuf::with_capacity(0).capacity(), 0);
+    assert_eq!(ByteRingBuf::with_capacity(0).capacity(), 0);
 }
 
 #[test]
 fn try_with_capacity_and_fullness() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::try_with_capacity(g).unwrap();
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::try_with_capacity(g).unwrap();
     assert!(!b.is_full());
     b.commit(g);
     assert!(b.is_full());
-    assert!(RingBuf::new().is_full()); // len == cap == 0
-    assert!(RingBuf::try_with_capacity(usize::MAX).is_err());
+    assert!(ByteRingBuf::new().is_full()); // len == cap == 0
+    assert!(ByteRingBuf::try_with_capacity(usize::MAX).is_err());
 }
 
 #[test]
 fn reserve_exact_and_shrink_to_fit() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::new();
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::new();
     b.reserve_exact(g);
     assert!(b.capacity() >= g);
     b.try_reserve_exact(g).unwrap();
@@ -548,13 +548,13 @@ fn reserve_exact_and_shrink_to_fit() {
 #[test]
 fn is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<RingBuf>();
+    assert_send_sync::<ByteRingBuf>();
 }
 
 #[test]
 fn writable_commit_consume_roundtrip() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     let pat = |i: usize| (i % 251) as u8;
     for (i, slot) in b.writable().iter_mut().enumerate() { *slot = pat(i); }
     b.commit(g);
@@ -567,8 +567,8 @@ fn writable_commit_consume_roundtrip() {
 
 #[test]
 fn wrap_boundary_states() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     let pat = |i: usize| (i % 251) as u8;
     for (i, slot) in b.writable().iter_mut().enumerate() { *slot = pat(i); }
     b.commit(g);
@@ -584,15 +584,15 @@ fn wrap_boundary_states() {
 
 #[test]
 fn commit_past_spare_capacity_panics() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.commit(g + 1)));
     assert!(got.is_err());
 }
 
 #[test]
 fn consume_past_len_panics() {
-    let b = RingBuf::new();
+    let b = ByteRingBuf::new();
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut b = b;
         b.consume(1);
@@ -602,8 +602,8 @@ fn consume_past_len_panics() {
 
 #[test]
 fn reserve_preserves_contents_and_resets_start() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     for (i, slot) in b.writable().iter_mut().enumerate() { *slot = (i % 251) as u8; }
     b.commit(g);
     b.consume(g / 3);
@@ -615,22 +615,22 @@ fn reserve_preserves_contents_and_resets_start() {
 
 #[test]
 fn try_reserve_overflow_is_an_error() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     let err = b.try_reserve(usize::MAX).unwrap_err();
     assert_eq!(std::format!("{err}"), "capacity overflow");
 }
 
 #[test]
 fn reserve_overflow_panics() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.reserve(usize::MAX)));
     assert!(got.is_err());
 }
 
 #[test]
 fn shrink_to_keeps_contents_and_lower_bound() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(4 * g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(4 * g);
     for (i, slot) in b.writable().iter_mut().take(g).enumerate() { *slot = (i % 251) as u8; }
     b.commit(g);
     let before: std::vec::Vec<u8> = b.as_slice().to_vec();
@@ -644,7 +644,7 @@ fn shrink_to_keeps_contents_and_lower_bound() {
 
 #[test]
 fn zero_capacity_is_valid() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     assert!(b.writable().is_empty());
     b.commit(0);
     b.consume(0);
@@ -655,7 +655,7 @@ fn zero_capacity_is_valid() {
 #[cfg(debug_assertions)]
 #[test]
 fn debug_pid_misuse_panics() {
-    let mut b = RingBuf::with_capacity(RingBuf::capacity_granularity());
+    let mut b = ByteRingBuf::with_capacity(ByteRingBuf::capacity_granularity());
     b.mapping.as_mut().unwrap().poison_pid_for_test();
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.as_slice()));
     assert!(got.is_err());
@@ -665,11 +665,11 @@ fn debug_pid_misuse_panics() {
 - [ ] **Step 2: Run to verify failure**
 
 Run: `cargo test --lib ring_buf::tests`
-Expected: FAIL to compile — `RingBuf` is not defined.
+Expected: FAIL to compile — `ByteRingBuf` is not defined.
 
 - [ ] **Step 3: Implement the core**
 
-- `struct RingBuf { mapping: Option<Mapping>, start: usize, len: usize, cap: usize }`.
+- `struct ByteRingBuf { mapping: Option<Mapping>, start: usize, len: usize, cap: usize }`.
 - `len()`/`capacity()` return the fields; `is_empty() == (len == 0)`; `is_full() == (len == cap)` (so an empty zero-capacity buffer is full, matching `VecDeque`'s `len == capacity` definition).
 - `assert_process` is `#[inline]`; in debug builds it calls `mapping.assert_process()` when `mapping.is_some()`; in release it is empty. Call it at the start of every data-touching or state-changing method.
 - `capacity_granularity()` calls `crate::os::granularity()` and panics with `TryReserveError` Display if the OS reports an invalid value.
@@ -686,7 +686,7 @@ Expected: FAIL to compile — `RingBuf` is not defined.
 - `reserve_exact`/`try_reserve_exact` use `target = needed`.
 - `shrink_to(min_capacity)`: target = `max(len, min_capacity)`; no-op if `target >= cap`; round up to the granularity and no-op again if the rounded target is `>= cap`; `target == 0` drops the mapping and sets `start = 0`; otherwise allocate/copy/swap. On allocation failure, keep the old mapping (best effort).
 - `shrink_to_fit()` = `shrink_to(0)`.
-- Add `unsafe impl Send for RingBuf {}` and `unsafe impl Sync for RingBuf {}` with `// SAFETY:` comments: the buffer uniquely owns its mapping, every mutation needs `&mut self`, and all `&self` methods only read initialized bytes and metadata.
+- Add `unsafe impl Send for ByteRingBuf {}` and `unsafe impl Sync for ByteRingBuf {}` with `// SAFETY:` comments: the buffer uniquely owns its mapping, every mutation needs `&mut self`, and all `&self` methods only read initialized bytes and metadata.
 
 - [ ] **Step 4: Run to verify pass**
 
@@ -697,7 +697,7 @@ Expected: PASS (all tests above).
 
 ```bash
 git add src/lib.rs src/ring_buf.rs
-git commit -m "feat: add RingBuf storage, spans, and capacity management"
+git commit -m "feat: add ByteRingBuf storage, spans, and capacity management"
 ```
 
 ---
@@ -709,7 +709,7 @@ git commit -m "feat: add RingBuf storage, spans, and capacity management"
 - Test: `src/ring_buf.rs` (extend the existing test module)
 
 **Interfaces:**
-- Consumes: Task 4's `RingBuf` internals.
+- Consumes: Task 4's `ByteRingBuf` internals.
 - Produces:
   - `push_back`, `push_front`, `push_back_mut`, `push_front_mut`
   - `pop_front`, `pop_back`
@@ -723,7 +723,7 @@ git commit -m "feat: add RingBuf storage, spans, and capacity management"
 ```rust
 #[test]
 fn push_back_pop_front_roundtrip() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     for x in 0..=255u8 { b.push_back(x); }
     for x in 0..=255u8 { assert_eq!(b.pop_front(), Some(x)); }
     assert!(b.is_empty());
@@ -731,7 +731,7 @@ fn push_back_pop_front_roundtrip() {
 
 #[test]
 fn push_front_pop_back_roundtrip() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     for x in 0..=255u8 { b.push_front(x); }
     for x in 0..=255u8 { assert_eq!(b.pop_back(), Some(x)); }
     assert!(b.is_empty());
@@ -739,8 +739,8 @@ fn push_front_pop_back_roundtrip() {
 
 #[test]
 fn queue_wraps() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     for i in 0..g { b.push_back((i % 251) as u8); }
     for _ in 0..g / 2 { b.pop_front(); }
     for i in 0..g / 2 { b.push_back((i % 251) as u8); }
@@ -751,8 +751,8 @@ fn queue_wraps() {
 
 #[test]
 fn push_grows_and_preserves_order() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     for i in 0..=g { b.push_back((i % 251) as u8); }
     assert!(b.capacity() > g);
     let expected: std::vec::Vec<u8> = (0..=g).map(|i| (i % 251) as u8).collect();
@@ -761,8 +761,8 @@ fn push_grows_and_preserves_order() {
 
 #[test]
 fn within_capacity_never_grows() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     for i in 0..g { b.push_back((i % 251) as u8); }
     let cap = b.capacity();
     assert_eq!(b.try_push_back_within_capacity(7), Err(7));
@@ -774,8 +774,8 @@ fn within_capacity_never_grows() {
 
 #[test]
 fn try_push_grows_when_needed() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     for i in 0..g { b.push_back((i % 251) as u8); }
     let old = b.capacity();
     let r = b.try_push_back(42).unwrap();
@@ -786,7 +786,7 @@ fn try_push_grows_when_needed() {
 
 #[test]
 fn front_back_get_and_mut() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     b.extend_from_slice(&[1, 2, 3]);
     assert_eq!(b.front(), Some(&1));
     assert_eq!(b.back(), Some(&3));
@@ -801,7 +801,7 @@ fn front_back_get_and_mut() {
 
 #[test]
 fn truncate_and_clear() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     b.extend_from_slice(&[1, 2, 3, 4]);
     b.truncate(2);
     assert_eq!(b.as_slice(), &[1, 2]);
@@ -817,8 +817,8 @@ fn truncate_and_clear() {
 
 #[test]
 fn extend_from_slice_handles_growth() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     let src: std::vec::Vec<u8> = (0..g + 17).map(|i| (i % 251) as u8).collect();
     b.extend_from_slice(&src);
     assert!(b.capacity() >= src.len());
@@ -855,7 +855,7 @@ Expected: PASS.
 
 ```bash
 git add src/ring_buf.rs
-git commit -m "feat: add RingBuf queue operations and fallible pushes"
+git commit -m "feat: add ByteRingBuf queue operations and fallible pushes"
 ```
 
 ---
@@ -868,7 +868,7 @@ git commit -m "feat: add RingBuf queue operations and fallible pushes"
 - Test: `src/ring_buf.rs` and `src/into_iter.rs`
 
 **Interfaces:**
-- Consumes: `RingBuf` core/queue methods.
+- Consumes: `ByteRingBuf` core/queue methods.
 - Produces: `Default`, `Debug`, `Clone`, `PartialEq`, `Eq`, `Deref<[u8]>`, `DerefMut`, `iter`, `iter_mut`, `IntoIterator` for owned/`&`/`&mut`, `IntoIter`, `Extend<u8>`, `Extend<&u8>`, `FromIterator<u8>`.
 
 - [ ] **Step 1: Write the failing trait tests**
@@ -876,7 +876,7 @@ git commit -m "feat: add RingBuf queue operations and fallible pushes"
 ```rust
 #[test]
 fn iter_and_iter_mut() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     b.extend_from_slice(&[1, 2, 3]);
     assert!(b.iter().copied().eq([1, 2, 3]));
     for x in b.iter_mut() { *x += 10; }
@@ -885,7 +885,7 @@ fn iter_and_iter_mut() {
 
 #[test]
 fn into_iter_owned_and_double_ended() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     b.extend_from_slice(&[1, 2, 3, 4]);
     let mut it = b.into_iter();
     assert_eq!(it.next(), Some(1));
@@ -896,17 +896,17 @@ fn into_iter_owned_and_double_ended() {
 
 #[test]
 fn extend_and_from_iter() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     b.extend([1, 2]);
     b.extend([&3, &4]);
-    let c: RingBuf = [5u8, 6].into_iter().collect();
+    let c: ByteRingBuf = [5u8, 6].into_iter().collect();
     assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
     assert_eq!(c.as_slice(), &[5, 6]);
 }
 
 #[test]
 fn clone_and_eq() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     b.extend_from_slice(&[1, 2, 3]);
     let c = b.clone();
     assert_eq!(b, c);
@@ -915,14 +915,14 @@ fn clone_and_eq() {
 
 #[test]
 fn debug_is_a_list() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     b.extend_from_slice(&[1, 2]);
     assert_eq!(std::format!("{b:?}"), "[1, 2]");
 }
 
 #[test]
 fn into_iterator_by_ref() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     b.extend_from_slice(&[1, 2, 3]);
     assert_eq!((&b).into_iter().copied().collect::<std::vec::Vec<_>>(), [1, 2, 3]);
     for x in &mut b { *x += 1; }
@@ -931,12 +931,12 @@ fn into_iterator_by_ref() {
 
 #[test]
 fn default_is_empty() {
-    assert!(RingBuf::default().is_empty());
+    assert!(ByteRingBuf::default().is_empty());
 }
 
 #[test]
 fn deref_and_index() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     b.extend_from_slice(&[10, 20, 30]);
     assert_eq!(b[1], 20);
     assert_eq!(&b[..2], &[10, 20]);
@@ -957,8 +957,8 @@ Expected: FAIL to compile — traits and `IntoIter` are missing.
 - `impl PartialEq`/`Eq`: compare `as_slice()`.
 - `impl Deref`/`DerefMut`: return `as_slice()`/`as_mut_slice()`.
 - `iter`/`iter_mut`: `as_slice().iter()` / `as_mut_slice().iter_mut()`.
-- `IntoIterator for RingBuf` → `IntoIter { buf: self }`; `for &RingBuf` → slice iter; `for &mut RingBuf` → slice iter mut.
-- `IntoIter` in `src/into_iter.rs`: `pub struct IntoIter { buf: RingBuf }`; `next` = `buf.pop_front()`, `next_back` = `buf.pop_back()`, `size_hint`/`len` from `buf.len()`, `ExactSizeIterator`, `FusedIterator`. The owned `RingBuf` drops the mapping when the iterator drops.
+- `IntoIterator for ByteRingBuf` → `IntoIter { buf: self }`; `for &ByteRingBuf` → slice iter; `for &mut ByteRingBuf` → slice iter mut.
+- `IntoIter` in `src/into_iter.rs`: `pub struct IntoIter { buf: ByteRingBuf }`; `next` = `buf.pop_front()`, `next_back` = `buf.pop_back()`, `size_hint`/`len` from `buf.len()`, `ExactSizeIterator`, `FusedIterator`. The owned `ByteRingBuf` drops the mapping when the iterator drops.
 - `Extend<u8>`: get `size_hint().0`, `reserve(lower)`, then `push_back` each item. `Extend<&u8>` delegates by copying. `FromIterator<u8>`: `let mut out = Self::new(); out.extend(iter); out`.
 
 - [ ] **Step 4: Run to verify pass**
@@ -983,8 +983,8 @@ git commit -m "feat: add collection traits and iterators"
 - Test: `src/buf.rs`
 
 **Interfaces:**
-- Consumes: `RingBuf` spans and queue methods.
-- Produces: `impl bytes::Buf for RingBuf` and `unsafe impl bytes::BufMut for RingBuf`.
+- Consumes: `ByteRingBuf` spans and queue methods.
+- Produces: `impl bytes::Buf for ByteRingBuf` and `unsafe impl bytes::BufMut for ByteRingBuf`.
 
 - [ ] **Step 1: Write the failing Buf/BufMut tests**
 
@@ -993,7 +993,7 @@ use bytes::{Buf, BufMut};
 
 #[test]
 fn buf_reads_and_advances() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     b.extend_from_slice(b"hello");
     assert_eq!(b.remaining(), 5);
     assert_eq!(b.chunk(), b"hello");
@@ -1004,7 +1004,7 @@ fn buf_reads_and_advances() {
 
 #[test]
 fn buf_advance_past_remaining_panics() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     b.extend_from_slice(b"x");
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.advance(2)));
     assert!(got.is_err());
@@ -1012,8 +1012,8 @@ fn buf_advance_past_remaining_panics() {
 
 #[test]
 fn buf_chunk_is_whole_readable_span_when_wrapped() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     b.commit(g);
     b.consume(g / 2);
     b.commit(g / 4); // start + len > cap
@@ -1023,8 +1023,8 @@ fn buf_chunk_is_whole_readable_span_when_wrapped() {
 
 #[test]
 fn buf_mut_remaining_is_fixed() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     assert_eq!(b.remaining_mut(), g);
     b.put_slice(b"abc");
     assert_eq!(b.remaining_mut(), g - 3);
@@ -1033,8 +1033,8 @@ fn buf_mut_remaining_is_fixed() {
 
 #[test]
 fn buf_mut_chunk_empty_iff_full() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     assert!(b.chunk_mut().len() != 0);
     b.put_slice(&std::vec![0u8; g]);
     assert!(b.chunk_mut().len() == 0);
@@ -1043,8 +1043,8 @@ fn buf_mut_chunk_empty_iff_full() {
 
 #[test]
 fn buf_mut_advance_past_remaining_panics() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         b.advance_mut(g + 1)
     }));
@@ -1053,8 +1053,8 @@ fn buf_mut_advance_past_remaining_panics() {
 
 #[test]
 fn buf_mut_put_slice_over_capacity_panics() {
-    let g = RingBuf::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
+    let g = ByteRingBuf::capacity_granularity();
+    let mut b = ByteRingBuf::with_capacity(g);
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         b.put_slice(&std::vec![0u8; g + 1]);
     }));
@@ -1067,7 +1067,7 @@ fn buf_mut_put_slice_over_capacity_panics() {
 
 #[test]
 fn buf_mut_zero_capacity() {
-    let mut b = RingBuf::new();
+    let mut b = ByteRingBuf::new();
     assert_eq!(b.remaining_mut(), 0);
     assert!(b.chunk_mut().len() == 0);
     unsafe { b.advance_mut(0) };
@@ -1083,13 +1083,13 @@ Expected: FAIL to compile — no `Buf`/`BufMut` impls.
 - [ ] **Step 3: Implement `src/buf.rs`**
 
 ```rust
-impl bytes::Buf for RingBuf {
+impl bytes::Buf for ByteRingBuf {
     fn remaining(&self) -> usize { self.len() }
     fn chunk(&self) -> &[u8] { self.as_slice() }
     fn advance(&mut self, cnt: usize) { self.consume(cnt); }
 }
 
-unsafe impl bytes::BufMut for RingBuf {
+unsafe impl bytes::BufMut for ByteRingBuf {
     fn remaining_mut(&self) -> usize { self.capacity() - self.len() }
     unsafe fn advance_mut(&mut self, cnt: usize) { self.commit(cnt); }
     fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
@@ -1124,7 +1124,7 @@ git commit -m "feat: implement fixed-capacity Buf and BufMut"
 - Test: itself
 
 **Interfaces:**
-- Consumes: the public `RingBuf` API.
+- Consumes: the public `ByteRingBuf` API.
 - Produces: a randomized correctness net.
 
 - [ ] **Step 1: Write the model test**
@@ -1133,7 +1133,7 @@ Use a deterministic xorshift64 PRNG and `std::collections::VecDeque<u8>`:
 
 ```rust
 use std::collections::VecDeque;
-use libringbuf::RingBuf;
+use libringbuf::ByteRingBuf;
 
 struct Rng(u64);
 impl Rng {
@@ -1148,9 +1148,9 @@ impl Rng {
 
 #[test]
 fn randomized_against_vecdeque() {
-    let g = RingBuf::capacity_granularity();
+    let g = ByteRingBuf::capacity_granularity();
     let mut rng = Rng(0x1234_5678_9abc_def0);
-    let mut buf = RingBuf::with_capacity(2 * g);
+    let mut buf = ByteRingBuf::with_capacity(2 * g);
     let mut model = VecDeque::new();
 
     for _ in 0..20_000 {
@@ -1192,12 +1192,12 @@ Add a deterministic boundary sweep:
 ```rust
 #[test]
 fn every_reachable_start_len_boundary() {
-    let g = RingBuf::capacity_granularity();
+    let g = ByteRingBuf::capacity_granularity();
     let cap = 4 * g;
     let pat = |i: usize| (i % 251) as u8;
     for &start in &[0usize, 1, g / 2, g, g - 1] {
         for &len in &[0usize, 1, g / 2, g - 1, g, cap - g, cap - 1, cap] {
-            let mut b = RingBuf::with_capacity(cap);
+            let mut b = ByteRingBuf::with_capacity(cap);
             for (i, slot) in b.writable().iter_mut().enumerate() { *slot = pat(i); }
             b.commit(cap);
             b.consume(start);
@@ -1248,10 +1248,10 @@ Include: what/why, the ASCII two-view diagram, guarantees (`as_slice`/`writable`
 Make the first example a compiling `rust` block:
 
 ```rust
-use libringbuf::RingBuf;
+use libringbuf::ByteRingBuf;
 use std::io::Read;
 
-let mut buf = RingBuf::with_capacity(8192);
+let mut buf = ByteRingBuf::with_capacity(8192);
 let mut src = std::io::Cursor::new(b"GET / HTTP/1.1\r\n\r\n");
 while !buf.is_full() {
     let n = src.read(buf.writable()).unwrap();
@@ -1443,11 +1443,11 @@ git commit -m "ci: add platform, Docker, MSRV, and cross-check jobs"
 #[cfg(target_os = "linux")]
 #[test]
 fn repeated_create_drop_does_not_grow_maps() {
-    use libringbuf::RingBuf;
-    let gran = RingBuf::capacity_granularity();
+    use libringbuf::ByteRingBuf;
+    let gran = ByteRingBuf::capacity_granularity();
     let maps = || std::fs::read_to_string("/proc/self/maps").unwrap().lines().count();
     let before = maps();
-    for _ in 0..100 { drop(RingBuf::with_capacity(gran)); }
+    for _ in 0..100 { drop(ByteRingBuf::with_capacity(gran)); }
     let after = maps();
     assert!(after <= before + 4, "mapping leak: {before} -> {after}");
 }

@@ -2,7 +2,7 @@
 
 **Status:** proposed
 **Date:** 2026-10-23
-**Crate:** `libringbuf` (`RingBuf`)
+**Crate:** `libringbuf` (`ByteRingBuf`)
 
 ## 1. Intent
 
@@ -20,7 +20,7 @@ even when the logical message wraps. Consuming bytes moves a start index; it
 never moves a message.
 
 It is a single-owner byte collection with the familiar `VecDeque<u8>` operations,
-not a generic `RingBuf<T>`, not a lock-free queue, and not an IPC object. The
+not a generic `ByteRingBuf<T>`, not a lock-free queue, and not an IPC object. The
 double mapping is the optimization; the public API is an ordinary buffer with a
 few byte-specific extras for the read path.
 
@@ -70,7 +70,7 @@ bare metal, wasm, or targets without virtual memory.
 
 ### Non-goals
 
-- Generic element types (`RingBuf<T>`); this is bytes only.
+- Generic element types (`ByteRingBuf<T>`); this is bytes only.
 - Bare metal, wasm, or targets without a usable virtual-memory primitive.
 - Multi-producer / multi-consumer queues, or a split producer/consumer handle
   pair (e.g. `rtrb`-style). One owner.
@@ -213,7 +213,7 @@ alias each other even though both lie inside the same 2×cap virtual reservation
 ### 5.2 State and invariants
 
 ```rust
-pub struct RingBuf {
+pub struct ByteRingBuf {
     mapping: Option<Mapping>, // None iff cap == 0
     start:   usize,           // 0 <= start < cap, or 0 when cap == 0
     len:     usize,           // 0 <= len <= cap
@@ -285,7 +285,7 @@ The collection face is `VecDeque<u8>`, minus element shuffling and two-span
 methods, plus the byte/read-path extras. The exact signatures:
 
 ```rust
-impl RingBuf {
+impl ByteRingBuf {
     // construction
     pub fn new() -> Self;                                  // capacity 0, no allocation
     pub fn with_capacity(capacity: usize) -> Self;         // panics on allocation failure
@@ -345,25 +345,25 @@ impl RingBuf {
     pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, u8>;
 }
 
-impl Default for RingBuf;                                  // new()
-impl Clone for RingBuf;                                    // copies contents; capacity rounds len
-impl core::fmt::Debug for RingBuf;                         // list of bytes
-impl PartialEq for RingBuf; impl Eq for RingBuf;           // contents only
-impl core::ops::Deref for RingBuf { type Target = [u8]; }  // as_slice()
-impl core::ops::DerefMut for RingBuf;                      // as_mut_slice()
-impl Extend<u8> for RingBuf; impl<'a> Extend<&'a u8> for RingBuf;
-impl FromIterator<u8> for RingBuf;
-impl IntoIterator for RingBuf;                             // IntoIter { buf }
-impl<'a> IntoIterator for &'a RingBuf;                     // slice::Iter
-impl<'a> IntoIterator for &'a mut RingBuf;                 // slice::IterMut
-impl bytes::Buf for RingBuf;
-unsafe impl bytes::BufMut for RingBuf;
-unsafe impl Send for RingBuf;
-unsafe impl Sync for RingBuf;
+impl Default for ByteRingBuf;                                  // new()
+impl Clone for ByteRingBuf;                                    // copies contents; capacity rounds len
+impl core::fmt::Debug for ByteRingBuf;                         // list of bytes
+impl PartialEq for ByteRingBuf; impl Eq for ByteRingBuf;           // contents only
+impl core::ops::Deref for ByteRingBuf { type Target = [u8]; }  // as_slice()
+impl core::ops::DerefMut for ByteRingBuf;                      // as_mut_slice()
+impl Extend<u8> for ByteRingBuf; impl<'a> Extend<&'a u8> for ByteRingBuf;
+impl FromIterator<u8> for ByteRingBuf;
+impl IntoIterator for ByteRingBuf;                             // IntoIter { buf }
+impl<'a> IntoIterator for &'a ByteRingBuf;                     // slice::Iter
+impl<'a> IntoIterator for &'a mut ByteRingBuf;                 // slice::IterMut
+impl bytes::Buf for ByteRingBuf;
+unsafe impl bytes::BufMut for ByteRingBuf;
+unsafe impl Send for ByteRingBuf;
+unsafe impl Sync for ByteRingBuf;
 ```
 
 `IntoIter` pops from the front (and back for `DoubleEndedIterator`), implements
-`ExactSizeIterator` + `FusedIterator`, and owns the `RingBuf` so the mapping is
+`ExactSizeIterator` + `FusedIterator`, and owns the `ByteRingBuf` so the mapping is
 unmapped when it drops.
 
 Semantics, stated against `VecDeque`:
@@ -396,7 +396,7 @@ Semantics, stated against `VecDeque`:
 
 Fork is not supported. The mapping is `MAP_SHARED`, so a `fork()` without
 `exec()` leaves parent and child referring to the same physical pages. A
-`RingBuf` must be created and used in one process; if a program forks, create the
+`ByteRingBuf` must be created and used in one process; if a program forks, create the
 buffer after the fork in the process that will use it. Debug builds record the
 creating pid in the mapping and panic on data access from another process;
 release builds omit the check and document the constraint. There is no
@@ -664,9 +664,9 @@ lifetime rather than implemented:
 
 This is a documented constraint, not a claim that inherited buffers are safe.
 
-**Send/Sync.** `RingBuf` owns its mapping; all mutation requires `&mut self`;
+**Send/Sync.** `ByteRingBuf` owns its mapping; all mutation requires `&mut self`;
 `&self` methods only read initialized bytes and metadata. Moving a buffer to
-another thread and sharing `&RingBuf` are therefore sound. The unsafe impls get
+another thread and sharing `&ByteRingBuf` are therefore sound. The unsafe impls get
 safety comments citing this.
 
 **Unmap and Drop.** `Drop` unmaps the 2×cap reservation (or frees the Windows
@@ -820,7 +820,7 @@ CI (`.github/workflows/ci.yml`):
 - Caches for cargo registry/target. No publishing automation in v1.
 
 "Don't hardcode" applies here too: Rust version via `ARG`, target triplets via
-the matrix, capacities/granularity via `RingBuf::capacity_granularity()` in
+the matrix, capacities/granularity via `ByteRingBuf::capacity_granularity()` in
 tests, no absolute host paths.
 
 ### 5.12 Documentation, metadata, and naming
@@ -842,7 +842,7 @@ tests, no absolute host paths.
   `libc = { version = "0.2", default-features = false }`; criterion 0.8 as a dev
   dependency for benches.
 - `LICENSE-MIT` and `LICENSE-APACHE`; `#![warn(missing_docs)]`.
-- Keep the type name `RingBuf` and the crate name `libringbuf` to avoid churn.
+- Keep the type name `ByteRingBuf` and the crate name `libringbuf` to avoid churn.
 - **Repository transition:** the existing prototype (`src/ring_buf.rs`,
   `src/os_alloc/**`, `non_null_ext.rs`, `sealed.rs`,
   `sized_type_properties.rs`) is deleted wholesale; there are no external users.
@@ -853,7 +853,7 @@ tests, no absolute host paths.
 ### 5.13 Read-loop example (the reason this exists)
 
 ```rust
-let mut buf = RingBuf::with_capacity(8 * 1024);
+let mut buf = ByteRingBuf::with_capacity(8 * 1024);
 
 loop {
     // Produce: one contiguous spare span, so one read fills as much as possible.

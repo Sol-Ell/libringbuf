@@ -14,7 +14,7 @@ use crate::os::{Mapping, granularity};
 /// A mirrored mapping reserves two views, so a capacity of at most half of
 /// `isize::MAX` keeps every pointer offset within `isize::MAX`. The effective
 /// limit for a platform is this value rounded down to its granularity, which
-/// is what [`RingBuf::round_up`] enforces.
+/// is what [`ByteRingBuf::round_up`] enforces.
 const MAX_CAPACITY: usize = isize::MAX as usize / 2;
 
 /// A growable byte ring buffer backed by a twice-mapped region of memory.
@@ -33,27 +33,27 @@ const MAX_CAPACITY: usize = isize::MAX as usize / 2;
 /// A buffer must be created and used in the same process. Debug builds record
 /// the creating process id and panic when data is accessed from another
 /// process; release builds omit that check.
-pub struct RingBuf {
+pub struct ByteRingBuf {
     mapping: Option<Mapping>,
     start: usize,
     len: usize,
     cap: usize,
 }
 
-// SAFETY: `RingBuf` uniquely owns its mapping, and every mutation requires
+// SAFETY: `ByteRingBuf` uniquely owns its mapping, and every mutation requires
 // `&mut self`, so moving it to another thread moves the only owner of the
 // backing memory. The mapping contains no thread-affine state.
-unsafe impl Send for RingBuf {}
+unsafe impl Send for ByteRingBuf {}
 
-// SAFETY: `&RingBuf` only exposes reads of initialized bytes (`as_slice`) and
+// SAFETY: `&ByteRingBuf` only exposes reads of initialized bytes (`as_slice`) and
 // metadata (`len`, `capacity`, `is_empty`, `is_full`, `capacity_granularity`);
 // all writes and all state changes require `&mut self`. Sharing the buffer
 // between threads therefore cannot produce unsynchronized writes or data
-// races without `&mut RingBuf`, which the borrow checker already excludes.
-unsafe impl Sync for RingBuf {}
+// races without `&mut ByteRingBuf`, which the borrow checker already excludes.
+unsafe impl Sync for ByteRingBuf {}
 
-impl RingBuf {
-    /// Creates an empty `RingBuf` with capacity zero and no allocation.
+impl ByteRingBuf {
+    /// Creates an empty `ByteRingBuf` with capacity zero and no allocation.
     pub fn new() -> Self {
         Self {
             mapping: None,
@@ -63,7 +63,7 @@ impl RingBuf {
         }
     }
 
-    /// Creates an empty `RingBuf` with capacity for at least `capacity` bytes.
+    /// Creates an empty `ByteRingBuf` with capacity for at least `capacity` bytes.
     ///
     /// The capacity is rounded up to a multiple of
     /// [`capacity_granularity`](Self::capacity_granularity); a `capacity` of
@@ -77,7 +77,7 @@ impl RingBuf {
         Self::try_with_capacity(capacity).unwrap_or_else(|err| panic!("{err}"))
     }
 
-    /// Creates an empty `RingBuf` with capacity for at least `capacity` bytes.
+    /// Creates an empty `ByteRingBuf` with capacity for at least `capacity` bytes.
     ///
     /// This is the fallible form of [`with_capacity`](Self::with_capacity).
     /// A `capacity` of zero performs no allocation and cannot fail.
@@ -918,14 +918,14 @@ impl RingBuf {
 }
 
 /// Creates an empty buffer with capacity zero and no allocation.
-impl Default for RingBuf {
+impl Default for ByteRingBuf {
     fn default() -> Self {
         Self::new()
     }
 }
 
 /// Formats the readable bytes as a list, like `VecDeque<u8>`.
-impl fmt::Debug for RingBuf {
+impl fmt::Debug for ByteRingBuf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()
     }
@@ -933,10 +933,10 @@ impl fmt::Debug for RingBuf {
 
 /// Clones the readable bytes into a new buffer.
 ///
-/// The new capacity is rounded up from [`len`](RingBuf::len), so it is not
+/// The new capacity is rounded up from [`len`](ByteRingBuf::len), so it is not
 /// necessarily the source capacity. Like `VecDeque::clone`, this panics if
 /// the allocation for the new mapping fails.
-impl Clone for RingBuf {
+impl Clone for ByteRingBuf {
     fn clone(&self) -> Self {
         let mut out = Self::with_capacity(self.len());
         out.extend_from_slice(self.as_slice());
@@ -945,17 +945,17 @@ impl Clone for RingBuf {
 }
 
 /// Compares the readable bytes, ignoring capacity.
-impl PartialEq for RingBuf {
+impl PartialEq for ByteRingBuf {
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl Eq for RingBuf {}
+impl Eq for ByteRingBuf {}
 
 /// Dereferences to exactly the readable bytes, so slice indexing and methods
 /// work directly on the buffer.
-impl Deref for RingBuf {
+impl Deref for ByteRingBuf {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
@@ -964,7 +964,7 @@ impl Deref for RingBuf {
 }
 
 /// Dereferences mutably to exactly the readable bytes.
-impl DerefMut for RingBuf {
+impl DerefMut for ByteRingBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
         self.as_mut_slice()
     }
@@ -974,7 +974,7 @@ impl DerefMut for RingBuf {
 ///
 /// Reserves the iterator's lower size hint before pushing; the buffer may
 /// still grow beyond that while extending. Panics if growing fails.
-impl Extend<u8> for RingBuf {
+impl Extend<u8> for ByteRingBuf {
     fn extend<I: IntoIterator<Item = u8>>(&mut self, iter: I) {
         let iter = iter.into_iter();
         self.reserve(iter.size_hint().0);
@@ -987,7 +987,7 @@ impl Extend<u8> for RingBuf {
 /// Appends a copy of every byte from the iterator to the back of the buffer.
 ///
 /// Delegates to [`Extend<u8>`] after copying the bytes.
-impl<'a> Extend<&'a u8> for RingBuf {
+impl<'a> Extend<&'a u8> for ByteRingBuf {
     fn extend<I: IntoIterator<Item = &'a u8>>(&mut self, iter: I) {
         self.extend(iter.into_iter().copied());
     }
@@ -996,7 +996,7 @@ impl<'a> Extend<&'a u8> for RingBuf {
 /// Collects bytes into a buffer, starting empty and extending it in order.
 ///
 /// The buffer grows as needed and panics if growing fails.
-impl FromIterator<u8> for RingBuf {
+impl FromIterator<u8> for ByteRingBuf {
     fn from_iter<I: IntoIterator<Item = u8>>(iter: I) -> Self {
         let mut out = Self::new();
         out.extend(iter);
@@ -1005,7 +1005,7 @@ impl FromIterator<u8> for RingBuf {
 }
 
 /// Consumes the buffer and yields its readable bytes as owned [`IntoIter`].
-impl IntoIterator for RingBuf {
+impl IntoIterator for ByteRingBuf {
     type Item = u8;
     type IntoIter = IntoIter;
 
@@ -1015,7 +1015,7 @@ impl IntoIterator for RingBuf {
 }
 
 /// Iterates over the readable bytes by shared reference.
-impl<'a> IntoIterator for &'a RingBuf {
+impl<'a> IntoIterator for &'a ByteRingBuf {
     type Item = &'a u8;
     type IntoIter = slice::Iter<'a, u8>;
 
@@ -1025,7 +1025,7 @@ impl<'a> IntoIterator for &'a RingBuf {
 }
 
 /// Iterates over the readable bytes by mutable reference.
-impl<'a> IntoIterator for &'a mut RingBuf {
+impl<'a> IntoIterator for &'a mut ByteRingBuf {
     type Item = &'a mut u8;
     type IntoIter = slice::IterMut<'a, u8>;
 
@@ -1040,7 +1040,7 @@ mod tests {
 
     #[test]
     fn new_is_empty_with_no_mapping() {
-        let b = RingBuf::new();
+        let b = ByteRingBuf::new();
         assert_eq!((b.len(), b.capacity()), (0, 0));
         assert!(b.is_empty());
         assert!(b.as_slice().is_empty());
@@ -1048,28 +1048,28 @@ mod tests {
 
     #[test]
     fn with_capacity_rounds_to_granularity() {
-        let g = RingBuf::capacity_granularity();
-        let b = RingBuf::with_capacity(1);
+        let g = ByteRingBuf::capacity_granularity();
+        let b = ByteRingBuf::with_capacity(1);
         assert_eq!(b.capacity(), g);
         assert_eq!(b.capacity() % g, 0);
-        assert_eq!(RingBuf::with_capacity(0).capacity(), 0);
+        assert_eq!(ByteRingBuf::with_capacity(0).capacity(), 0);
     }
 
     #[test]
     fn try_with_capacity_and_fullness() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::try_with_capacity(g).unwrap();
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::try_with_capacity(g).unwrap();
         assert!(!b.is_full());
         b.commit(g);
         assert!(b.is_full());
-        assert!(RingBuf::new().is_full()); // len == cap == 0
-        assert!(RingBuf::try_with_capacity(usize::MAX).is_err());
+        assert!(ByteRingBuf::new().is_full()); // len == cap == 0
+        assert!(ByteRingBuf::try_with_capacity(usize::MAX).is_err());
     }
 
     #[test]
     fn reserve_exact_and_shrink_to_fit() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::new();
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::new();
         b.reserve_exact(g);
         assert!(b.capacity() >= g);
         b.try_reserve_exact(g).unwrap();
@@ -1081,13 +1081,13 @@ mod tests {
     #[test]
     fn is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<RingBuf>();
+        assert_send_sync::<ByteRingBuf>();
     }
 
     #[test]
     fn writable_commit_consume_roundtrip() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         let pat = |i: usize| (i % 251) as u8;
         for (i, slot) in b.writable().iter_mut().enumerate() {
             *slot = pat(i);
@@ -1102,8 +1102,8 @@ mod tests {
 
     #[test]
     fn as_mut_slice_edits_readable_bytes() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for (i, slot) in b.writable().iter_mut().enumerate() {
             *slot = (i % 251) as u8;
         }
@@ -1116,8 +1116,8 @@ mod tests {
 
     #[test]
     fn wrap_boundary_states() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         let pat = |i: usize| (i % 251) as u8;
         for (i, slot) in b.writable().iter_mut().enumerate() {
             *slot = pat(i);
@@ -1135,15 +1135,15 @@ mod tests {
 
     #[test]
     fn commit_past_spare_capacity_panics() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.commit(g + 1)));
         assert!(got.is_err());
     }
 
     #[test]
     fn consume_past_len_panics() {
-        let b = RingBuf::new();
+        let b = ByteRingBuf::new();
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut b = b;
             b.consume(1);
@@ -1153,8 +1153,8 @@ mod tests {
 
     #[test]
     fn reserve_preserves_contents_and_resets_start() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for (i, slot) in b.writable().iter_mut().enumerate() {
             *slot = (i % 251) as u8;
         }
@@ -1168,8 +1168,8 @@ mod tests {
 
     #[test]
     fn growth_copies_wrapped_readable_span() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for (i, slot) in b.writable().iter_mut().enumerate() {
             *slot = (i % 251) as u8;
         }
@@ -1187,22 +1187,22 @@ mod tests {
 
     #[test]
     fn try_reserve_overflow_is_an_error() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         let err = b.try_reserve(usize::MAX).unwrap_err();
         assert_eq!(std::format!("{err}"), "capacity overflow");
     }
 
     #[test]
     fn reserve_overflow_panics() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.reserve(usize::MAX)));
         assert!(got.is_err());
     }
 
     #[test]
     fn shrink_to_keeps_contents_and_lower_bound() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(4 * g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(4 * g);
         for (i, slot) in b.writable().iter_mut().take(g).enumerate() {
             *slot = (i % 251) as u8;
         }
@@ -1218,10 +1218,10 @@ mod tests {
 
     #[test]
     fn shrink_to_preserves_wrapped_contents() {
-        let g = RingBuf::capacity_granularity();
+        let g = ByteRingBuf::capacity_granularity();
         let cap = 4 * g;
         let pat = |i: usize| (i % 251) as u8;
-        let mut b = RingBuf::with_capacity(cap);
+        let mut b = ByteRingBuf::with_capacity(cap);
         for (i, slot) in b.writable().iter_mut().enumerate() {
             *slot = pat(i);
         }
@@ -1241,7 +1241,7 @@ mod tests {
 
     #[test]
     fn zero_capacity_is_valid() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         // A zero-capacity buffer has no mapping, so the debug pid check has
         // nothing to assert; every data method must still work.
         assert!(b.as_slice().is_empty());
@@ -1256,7 +1256,7 @@ mod tests {
 
     #[test]
     fn push_back_pop_front_roundtrip() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         for x in 0..=255u8 {
             b.push_back(x);
         }
@@ -1268,7 +1268,7 @@ mod tests {
 
     #[test]
     fn push_front_pop_back_roundtrip() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         for x in 0..=255u8 {
             b.push_front(x);
         }
@@ -1280,8 +1280,8 @@ mod tests {
 
     #[test]
     fn queue_wraps() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
@@ -1298,8 +1298,8 @@ mod tests {
 
     #[test]
     fn push_grows_and_preserves_order() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for i in 0..=g {
             b.push_back((i % 251) as u8);
         }
@@ -1310,8 +1310,8 @@ mod tests {
 
     #[test]
     fn within_capacity_never_grows() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
@@ -1325,8 +1325,8 @@ mod tests {
 
     #[test]
     fn try_push_grows_when_needed() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
@@ -1339,7 +1339,7 @@ mod tests {
 
     #[test]
     fn front_back_get_and_mut() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend_from_slice(&[1, 2, 3]);
         assert_eq!(b.front(), Some(&1));
         assert_eq!(b.back(), Some(&3));
@@ -1354,7 +1354,7 @@ mod tests {
 
     #[test]
     fn truncate_and_clear() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend_from_slice(&[1, 2, 3, 4]);
         b.truncate(2);
         assert_eq!(b.as_slice(), &[1, 2]);
@@ -1370,8 +1370,8 @@ mod tests {
 
     #[test]
     fn extend_from_slice_handles_growth() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         let src: std::vec::Vec<u8> = (0..g + 17).map(|i| (i % 251) as u8).collect();
         b.extend_from_slice(&src);
         assert!(b.capacity() >= src.len());
@@ -1380,7 +1380,7 @@ mod tests {
 
     #[test]
     fn push_mut_variants_return_and_write_slots() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         *b.push_back_mut(1) = 11;
         *b.push_front_mut(2) = 22;
         assert_eq!(b.as_slice(), &[22, 11]);
@@ -1391,7 +1391,7 @@ mod tests {
 
     #[test]
     fn try_push_front_and_within_capacity_success() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         assert_eq!(b.try_push_front_within_capacity(1), Err(1));
         assert_eq!(b.capacity(), 0);
         *b.try_push_front(2).unwrap() = 20;
@@ -1406,7 +1406,7 @@ mod tests {
 
     #[test]
     fn empty_ends_return_none() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         assert_eq!(b.front(), None);
         assert_eq!(b.back(), None);
         assert_eq!(b.get(0), None);
@@ -1421,8 +1421,8 @@ mod tests {
 
     #[test]
     fn get_and_back_after_wrap() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
@@ -1442,8 +1442,8 @@ mod tests {
 
     #[test]
     fn pop_front_wraps_start_with_bytes_remaining() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
@@ -1461,8 +1461,8 @@ mod tests {
 
     #[test]
     fn pop_back_after_wrap_preserves_order() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
@@ -1485,8 +1485,8 @@ mod tests {
 
     #[test]
     fn truncate_and_clear_keep_capacity_and_reset_start() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         b.extend_from_slice(&[1, 2, 3, 4]);
         b.consume(1);
         assert_eq!(b.as_slice(), &[2, 3, 4]);
@@ -1507,7 +1507,7 @@ mod tests {
 
     #[test]
     fn iter_and_iter_mut() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend_from_slice(&[1, 2, 3]);
         assert!(b.iter().copied().eq([1, 2, 3]));
         for x in b.iter_mut() {
@@ -1518,7 +1518,7 @@ mod tests {
 
     #[test]
     fn into_iter_owned_and_double_ended() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend_from_slice(&[1, 2, 3, 4]);
         let mut it = b.into_iter();
         assert_eq!(it.next(), Some(1));
@@ -1529,17 +1529,17 @@ mod tests {
 
     #[test]
     fn extend_and_from_iter() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend([1, 2]);
         b.extend([&3, &4]);
-        let c: RingBuf = [5u8, 6].into_iter().collect();
+        let c: ByteRingBuf = [5u8, 6].into_iter().collect();
         assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
         assert_eq!(c.as_slice(), &[5, 6]);
     }
 
     #[test]
     fn clone_and_eq() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend_from_slice(&[1, 2, 3]);
         let c = b.clone();
         assert_eq!(b, c);
@@ -1548,14 +1548,14 @@ mod tests {
 
     #[test]
     fn debug_is_a_list() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend_from_slice(&[1, 2]);
         assert_eq!(std::format!("{b:?}"), "[1, 2]");
     }
 
     #[test]
     fn into_iterator_by_ref() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend_from_slice(&[1, 2, 3]);
         assert_eq!(
             (&b).into_iter().copied().collect::<std::vec::Vec<_>>(),
@@ -1569,12 +1569,12 @@ mod tests {
 
     #[test]
     fn default_is_empty() {
-        assert!(RingBuf::default().is_empty());
+        assert!(ByteRingBuf::default().is_empty());
     }
 
     #[test]
     fn deref_and_index() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend_from_slice(&[10, 20, 30]);
         assert_eq!(b[1], 20);
         assert_eq!(&b[..2], &[10, 20]);
@@ -1583,7 +1583,7 @@ mod tests {
 
     #[test]
     fn deref_mut_mutates_readable_bytes() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend_from_slice(&[1, 2, 3]);
         b[1] = 20;
         let slice: &mut [u8] = &mut b;
@@ -1594,17 +1594,17 @@ mod tests {
 
     #[test]
     fn iter_on_empty_buffer_is_empty() {
-        let b = RingBuf::new();
+        let b = ByteRingBuf::new();
         assert_eq!(b.iter().next(), None);
         assert_eq!(b.iter().len(), 0);
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         assert!(b.iter_mut().next().is_none());
     }
 
     #[test]
     fn iter_mut_over_wrapped_span() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
@@ -1623,8 +1623,8 @@ mod tests {
 
     #[test]
     fn deref_exposes_readable_bytes_across_wrap() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
@@ -1643,8 +1643,8 @@ mod tests {
 
     #[test]
     fn clone_copies_contents_and_rounds_capacity() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(4 * g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(4 * g);
         b.extend_from_slice(&[1, 2, 3]);
         let c = b.clone();
         assert_eq!(c.as_slice(), &[1, 2, 3]);
@@ -1655,20 +1655,20 @@ mod tests {
 
     #[test]
     fn clone_and_default_of_empty_are_zero_capacity() {
-        let b = RingBuf::new();
+        let b = ByteRingBuf::new();
         let c = b.clone();
         assert!(c.is_empty());
         assert_eq!(c.capacity(), 0);
-        let d = RingBuf::default();
+        let d = ByteRingBuf::default();
         assert!(d.is_empty());
         assert_eq!(d.capacity(), 0);
     }
 
     #[test]
     fn eq_compares_only_contents() {
-        let g = RingBuf::capacity_granularity();
-        let mut a = RingBuf::with_capacity(4 * g);
-        let mut b = RingBuf::new();
+        let g = ByteRingBuf::capacity_granularity();
+        let mut a = ByteRingBuf::with_capacity(4 * g);
+        let mut b = ByteRingBuf::new();
         a.extend_from_slice(&[1, 2, 3]);
         b.extend_from_slice(&[1, 2, 3]);
         assert_eq!(a, b);
@@ -1679,9 +1679,9 @@ mod tests {
 
     #[test]
     fn debug_of_empty_and_wrapped() {
-        assert_eq!(std::format!("{:?}", RingBuf::new()), "[]");
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        assert_eq!(std::format!("{:?}", ByteRingBuf::new()), "[]");
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
@@ -1695,7 +1695,7 @@ mod tests {
 
     #[test]
     fn extend_reserves_lower_size_hint() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         let items: std::vec::Vec<u8> = (0..17).map(|i| i as u8).collect();
         b.extend(items.iter().copied());
         assert!(b.capacity() >= items.len());
@@ -1704,7 +1704,7 @@ mod tests {
 
     #[test]
     fn from_iter_empty_is_empty_and_unallocated() {
-        let b: RingBuf = core::iter::empty::<u8>().collect();
+        let b: ByteRingBuf = core::iter::empty::<u8>().collect();
         assert!(b.is_empty());
         assert_eq!(b.capacity(), 0);
     }
@@ -1712,7 +1712,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn debug_pid_misuse_panics() {
-        let mut b = RingBuf::with_capacity(RingBuf::capacity_granularity());
+        let mut b = ByteRingBuf::with_capacity(ByteRingBuf::capacity_granularity());
         b.mapping.as_mut().unwrap().poison_pid_for_test();
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.as_slice()));
         assert!(got.is_err());

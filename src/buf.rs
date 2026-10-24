@@ -1,10 +1,10 @@
-//! `bytes::Buf` and `bytes::BufMut` implementations for [`RingBuf`].
+//! `bytes::Buf` and `bytes::BufMut` implementations for [`ByteRingBuf`].
 
 use bytes::buf::UninitSlice;
 
-use crate::RingBuf;
+use crate::ByteRingBuf;
 
-impl bytes::Buf for RingBuf {
+impl bytes::Buf for ByteRingBuf {
     fn remaining(&self) -> usize {
         self.len()
     }
@@ -29,7 +29,7 @@ impl bytes::Buf for RingBuf {
 // `advance_mut` commits at most the spare capacity (panicking otherwise). The
 // buffer never grows, and the returned memory is mapped and zero-initialized,
 // so callers that write less than they advance cannot trigger UB here.
-unsafe impl bytes::BufMut for RingBuf {
+unsafe impl bytes::BufMut for ByteRingBuf {
     fn remaining_mut(&self) -> usize {
         self.capacity() - self.len()
     }
@@ -53,12 +53,12 @@ unsafe impl bytes::BufMut for RingBuf {
 
 #[cfg(test)]
 mod tests {
-    use crate::RingBuf;
+    use crate::ByteRingBuf;
     use bytes::{Buf, BufMut};
 
     #[test]
     fn buf_reads_and_advances() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend_from_slice(b"hello");
         assert_eq!(b.remaining(), 5);
         assert_eq!(b.chunk(), b"hello");
@@ -69,7 +69,7 @@ mod tests {
 
     #[test]
     fn buf_advance_past_remaining_panics() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         b.extend_from_slice(b"x");
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.advance(2)))
             .expect_err("advancing past the remaining bytes must panic");
@@ -88,8 +88,8 @@ mod tests {
 
     #[test]
     fn buf_chunk_is_whole_readable_span_when_wrapped() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         b.commit(g);
         b.consume(g / 2);
         b.commit(g / 4); // start + len > cap
@@ -99,8 +99,8 @@ mod tests {
 
     #[test]
     fn buf_mut_remaining_is_fixed() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         assert_eq!(b.remaining_mut(), g);
         b.put_slice(b"abc");
         assert_eq!(b.remaining_mut(), g - 3);
@@ -109,8 +109,8 @@ mod tests {
 
     #[test]
     fn buf_mut_chunk_empty_iff_full() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         assert!(b.chunk_mut().len() != 0);
         b.put_slice(&std::vec![0u8; g]);
         assert!(b.chunk_mut().len() == 0);
@@ -119,8 +119,8 @@ mod tests {
 
     #[test]
     fn buf_mut_advance_past_remaining_panics() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             b.advance_mut(g + 1)
         }));
@@ -129,8 +129,8 @@ mod tests {
 
     #[test]
     fn buf_mut_put_slice_over_capacity_panics() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             b.put_slice(&std::vec![0u8; g + 1]);
         }));
@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn buf_mut_zero_capacity() {
-        let mut b = RingBuf::new();
+        let mut b = ByteRingBuf::new();
         assert_eq!(b.remaining_mut(), 0);
         assert!(b.chunk_mut().len() == 0);
         unsafe { b.advance_mut(0) };
@@ -152,8 +152,8 @@ mod tests {
 
     #[test]
     fn buf_mut_advance_mut_commits_written_bytes() {
-        let g = RingBuf::capacity_granularity();
-        let mut b = RingBuf::with_capacity(g);
+        let g = ByteRingBuf::capacity_granularity();
+        let mut b = ByteRingBuf::with_capacity(g);
         b.commit(g);
         b.consume(g / 2);
         b.commit(g / 4); // wrapped: start + len > cap

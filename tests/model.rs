@@ -1,4 +1,4 @@
-//! Differential model tests: `RingBuf` against `std::collections::VecDeque<u8>`.
+//! Differential model tests: `ByteRingBuf` against `std::collections::VecDeque<u8>`.
 //!
 //! `randomized_against_vecdeque` drives 20,000 deterministic PRNG operations
 //! against the same operation sequence on a `VecDeque<u8>` and checks the
@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use libringbuf::RingBuf;
+use libringbuf::ByteRingBuf;
 
 /// Deterministic xorshift64 PRNG (the test must not depend on `rand`).
 struct Rng(u64);
@@ -54,7 +54,7 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 fn failure_context(
     step: usize,
     op: &str,
-    buf: &RingBuf,
+    buf: &ByteRingBuf,
     model: &VecDeque<u8>,
     history: &VecDeque<String>,
 ) -> String {
@@ -107,9 +107,9 @@ fn guarded<T>(
     step: usize,
     op: &str,
     history: &mut VecDeque<String>,
-    buf: &mut RingBuf,
+    buf: &mut ByteRingBuf,
     model: &mut VecDeque<u8>,
-    body: impl FnOnce(&mut RingBuf, &mut VecDeque<u8>) -> T,
+    body: impl FnOnce(&mut ByteRingBuf, &mut VecDeque<u8>) -> T,
 ) -> T {
     history.push_back(format!(
         "step {step}: {op} [before: len = {}, capacity = {}]",
@@ -135,7 +135,7 @@ fn guarded<T>(
 fn check_state(
     step: usize,
     op: &str,
-    buf: &RingBuf,
+    buf: &ByteRingBuf,
     model: &VecDeque<u8>,
     history: &VecDeque<String>,
     granularity: usize,
@@ -190,7 +190,7 @@ fn check_state(
 fn check_capacity_floor(
     step: usize,
     op: &str,
-    buf: &RingBuf,
+    buf: &ByteRingBuf,
     model: &VecDeque<u8>,
     history: &VecDeque<String>,
     floor: usize,
@@ -225,14 +225,14 @@ fn assert_contents_eq(actual: &[u8], expected: &[u8], context: &str) {
 
 #[test]
 fn randomized_against_vecdeque() {
-    let g = RingBuf::capacity_granularity();
+    let g = ByteRingBuf::capacity_granularity();
     assert!(
         g > 0 && g.is_power_of_two(),
         "invalid capacity granularity {g}"
     );
 
     let mut rng = Rng(SEED);
-    let mut buf = RingBuf::with_capacity(2 * g);
+    let mut buf = ByteRingBuf::with_capacity(2 * g);
     assert!(
         buf.capacity() >= 2 * g,
         "initial capacity {} is below the requested {}",
@@ -470,7 +470,7 @@ fn randomized_against_vecdeque() {
 
 #[test]
 fn every_reachable_start_len_boundary() {
-    let g = RingBuf::capacity_granularity();
+    let g = ByteRingBuf::capacity_granularity();
     assert!(
         g > 0 && g.is_power_of_two(),
         "invalid capacity granularity {g}"
@@ -493,7 +493,7 @@ fn every_reachable_start_len_boundary() {
                 "invalid sweep point: start = {start}, len = {len}, cap = {cap}",
             );
 
-            let mut b = RingBuf::with_capacity(cap);
+            let mut b = ByteRingBuf::with_capacity(cap);
             assert_eq!(b.capacity(), cap, "with_capacity({cap}) rounded down");
             for (i, slot) in b.writable().iter_mut().enumerate() {
                 *slot = pat(i);

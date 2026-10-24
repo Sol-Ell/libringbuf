@@ -279,7 +279,7 @@ impl Mapping {
     }
 
     /// Returns the capacity of one view, in bytes.
-    #[allow(dead_code)] // Used by the backend tests; `RingBuf` keeps its own `cap` field.
+    #[allow(dead_code)] // Used by the backend tests; `ByteRingBuf` keeps its own `cap` field.
     pub(crate) fn len(&self) -> usize {
         self.cap
     }
@@ -290,7 +290,7 @@ impl Mapping {
     pub(crate) fn assert_process(&self) {
         assert!(
             self.pid == current_pid(),
-            "RingBuf memory is being used in a different process; buffers are not fork-safe. Create the buffer after fork."
+            "ByteRingBuf memory is being used in a different process; buffers are not fork-safe. Create the buffer after fork."
         );
     }
 
