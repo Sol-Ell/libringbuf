@@ -15,9 +15,13 @@
 use std::collections::VecDeque;
 use std::hint::black_box;
 
+use bytes::Buf;
 use bytes::BytesMut;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use libringbuf::ByteRingBuf;
+use libringbuf::RingBuf;
+
+/// The benchmarks exercise the byte specialization of the generic buffer.
+type ByteRingBuf = RingBuf<u8>;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -51,14 +55,18 @@ fn chunk_sizes(gran: usize, cap: usize) -> Vec<usize> {
     chunks
 }
 
-/// Fills a `ByteRingBuf` to `cap` in chunks, then drains it in chunks.
+/// Fills a `RingBuf<u8>` to `cap` in chunks, then drains it in chunks.
 fn fill_drain_ring(buf: &mut ByteRingBuf, cap: usize, chunk: usize, src: &[u8]) -> u8 {
-    // Fill: write chunk-sized pieces through `writable` and publish each one
-    // with `commit`.
+    // Fill: write chunk-sized pieces through `spare_capacity_mut` and publish
+    // each one with `set_len`.
     while buf.len() < cap {
         let n = chunk.min(cap - buf.len());
-        buf.writable()[..n].copy_from_slice(&src[..n]);
-        buf.commit(n);
+        let old_len = buf.len();
+        for (slot, &byte) in buf.spare_capacity_mut()[..n].iter_mut().zip(&src[..n]) {
+            slot.write(byte);
+        }
+        // SAFETY: the loop above initialized exactly `n` spare slots.
+        unsafe { buf.set_len(old_len + n) };
     }
     black_box(&buf);
 
@@ -70,7 +78,7 @@ fn fill_drain_ring(buf: &mut ByteRingBuf, cap: usize, chunk: usize, src: &[u8]) 
         for &byte in &buf.as_slice()[..n] {
             sum = sum.wrapping_add(black_box(byte));
         }
-        buf.consume(n);
+        buf.advance(n);
     }
     black_box(sum)
 }
@@ -171,7 +179,7 @@ fn fill_drain_comparison(c: &mut Criterion) {
 
 /// Consumes half of a 64 KiB buffer, refills it, and scans the wrapped span.
 fn wrapped_scan_ring(buf: &mut ByteRingBuf, src: &[u8], prefix: usize) -> u8 {
-    buf.consume(prefix);
+    buf.advance(prefix);
     buf.extend_from_slice(&src[..prefix]);
     checksum(black_box(buf.as_slice()))
 }
@@ -205,7 +213,7 @@ fn wrapped_scan(c: &mut Criterion) {
 
     let mut buf = ByteRingBuf::with_capacity(cap);
     buf.extend_from_slice(&src);
-    buf.consume(prefix);
+    buf.advance(prefix);
     assert_eq!(buf.len(), cap - prefix);
     buf.extend_from_slice(&src[..prefix]);
     // `start` is now mid-buffer and the buffer is full, so the readable span

@@ -1,15 +1,21 @@
 //! Layout checks for the public container.
 
-#[cfg(not(debug_assertions))]
-use libringbuf::ByteRingBuf;
+use core::mem::size_of;
+use libringbuf::RingBuf;
 
-/// Release builds carry only the mapping (ptr + capacity) and the start/len
-/// indices. Debug builds add the fork-guard pid, so they are one word larger.
 #[test]
 #[cfg(not(debug_assertions))]
-fn byte_ring_buf_is_four_words() {
-    assert_eq!(
-        core::mem::size_of::<ByteRingBuf>(),
-        4 * core::mem::size_of::<usize>(),
-    );
+fn layout_is_four_words_for_every_t() {
+    const W: usize = size_of::<usize>();
+    assert_eq!(size_of::<RingBuf<u8>>(), 4 * W);
+    assert_eq!(size_of::<RingBuf<u64>>(), 4 * W);
+    assert_eq!(size_of::<RingBuf<[u8; 24]>>(), 4 * W);
+    assert_eq!(size_of::<RingBuf<()>>(), 4 * W);
+    assert_eq!(size_of::<RingBuf<[u8; 65536]>>(), 4 * W);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn debug_layout_adds_the_pid_word() {
+    assert_eq!(size_of::<RingBuf<u8>>(), 5 * size_of::<usize>());
 }

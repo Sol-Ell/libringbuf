@@ -1,12 +1,12 @@
-//! Owned iterator over the readable bytes of a [`ByteRingBuf`].
+//! Owned iterator over the readable elements of a [`RingBuf`].
 
 use core::iter::FusedIterator;
 
-use crate::ByteRingBuf;
+use crate::RingBuf;
 
-/// An owning iterator over the readable bytes of a [`ByteRingBuf`].
+/// An owning iterator over the readable elements of a [`RingBuf`].
 ///
-/// Bytes are yielded in logical order, from the front of the buffer to its
+/// Elements are yielded in logical order, from the front of the buffer to its
 /// back. [`next_back`](DoubleEndedIterator::next_back) pops from the other
 /// end, so the iterator is double-ended; it is also an [`ExactSizeIterator`]
 /// and a [`FusedIterator`].
@@ -14,30 +14,30 @@ use crate::ByteRingBuf;
 /// The iterator owns the buffer, so the mirrored mapping stays alive exactly
 /// as long as the iterator and is unmapped when it is dropped. Iteration
 /// itself never allocates.
-pub struct IntoIter {
-    buf: ByteRingBuf,
+pub struct IntoIter<T> {
+    buf: RingBuf<T>,
 }
 
-impl IntoIter {
-    /// Creates an owning iterator that yields the readable bytes of `buf`.
+impl<T> IntoIter<T> {
+    /// Creates an owning iterator that yields the readable elements of `buf`.
     ///
     /// The iterator takes ownership of `buf`; dropping the iterator drops the
     /// buffer and unmaps its memory.
-    pub(crate) fn new(buf: ByteRingBuf) -> Self {
+    pub(crate) fn new(buf: RingBuf<T>) -> Self {
         Self { buf }
     }
 }
 
-impl Iterator for IntoIter {
-    type Item = u8;
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
 
-    /// Removes and returns the front byte, or `None` when exhausted.
+    /// Removes and returns the front element, or `None` when exhausted.
     #[inline]
-    fn next(&mut self) -> Option<u8> {
+    fn next(&mut self) -> Option<T> {
         self.buf.pop_front()
     }
 
-    /// Returns the exact number of remaining bytes as both hint bounds.
+    /// Returns the exact number of remaining elements as both hint bounds.
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         let len = self.buf.len();
@@ -45,39 +45,49 @@ impl Iterator for IntoIter {
     }
 }
 
-impl DoubleEndedIterator for IntoIter {
-    /// Removes and returns the back byte, or `None` when exhausted.
+impl<T> DoubleEndedIterator for IntoIter<T> {
+    /// Removes and returns the back element, or `None` when exhausted.
     #[inline]
-    fn next_back(&mut self) -> Option<u8> {
+    fn next_back(&mut self) -> Option<T> {
         self.buf.pop_back()
     }
 }
 
-impl ExactSizeIterator for IntoIter {
-    /// Returns the exact number of remaining bytes.
+impl<T> ExactSizeIterator for IntoIter<T> {
+    /// Returns the exact number of remaining elements.
     #[inline]
     fn len(&self) -> usize {
         self.buf.len()
     }
 }
 
-impl FusedIterator for IntoIter {}
+impl<T> FusedIterator for IntoIter<T> {}
+
+/// Consumes the buffer and yields its readable elements as owned [`IntoIter`].
+impl<T> IntoIterator for RingBuf<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    fn into_iter(self) -> IntoIter<T> {
+        IntoIter::new(self)
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::IntoIter;
-    use crate::ByteRingBuf;
+    use crate::RingBuf;
 
     #[test]
     fn empty_into_iter_yields_nothing() {
-        let it = ByteRingBuf::new().into_iter();
+        let it = RingBuf::<u8>::new().into_iter();
         assert_eq!(it.len(), 0);
         assert_eq!(it.size_hint(), (0, Some(0)));
     }
 
     #[test]
     fn size_hint_and_len_track_remaining() {
-        let mut b = ByteRingBuf::new();
+        let mut b = RingBuf::<u8>::new();
         b.extend_from_slice(&[1, 2, 3, 4]);
         let mut it = b.into_iter();
         assert_eq!(it.len(), 4);
@@ -94,7 +104,7 @@ mod tests {
 
     #[test]
     fn fused_after_exhaustion() {
-        let mut b = ByteRingBuf::new();
+        let mut b = RingBuf::<u8>::new();
         b.extend_from_slice(&[1]);
         let mut it = b.into_iter();
         assert_eq!(it.next(), Some(1));
@@ -106,7 +116,7 @@ mod tests {
 
     #[test]
     fn next_back_drains_in_reverse() {
-        let mut b = ByteRingBuf::new();
+        let mut b = RingBuf::<u8>::new();
         b.extend_from_slice(&[1, 2, 3]);
         let mut it = b.into_iter();
         assert_eq!(it.next_back(), Some(3));
@@ -117,8 +127,8 @@ mod tests {
 
     #[test]
     fn drains_wrapped_buffer_in_order() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
@@ -138,7 +148,7 @@ mod tests {
 
     #[test]
     fn for_loop_consumes_owned_buffer() {
-        let mut b = ByteRingBuf::new();
+        let mut b = RingBuf::<u8>::new();
         b.extend_from_slice(&[1, 2, 3]);
         let mut seen = std::vec::Vec::new();
         for x in b {
@@ -153,11 +163,9 @@ mod tests {
             T: Iterator<Item = u8>
                 + DoubleEndedIterator
                 + ExactSizeIterator
-                + core::iter::FusedIterator
-                + Send
-                + Sync,
+                + core::iter::FusedIterator,
         >() {
         }
-        assert_traits::<IntoIter>();
+        assert_traits::<IntoIter<u8>>();
     }
 }

@@ -12,7 +12,10 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use libringbuf::ByteRingBuf;
+use libringbuf::RingBuf;
+
+/// The model tests exercise the byte specialization of the generic buffer.
+type ByteRingBuf = RingBuf<u8>;
 
 /// Deterministic xorshift64 PRNG (the test must not depend on `rand`).
 struct Rng(u64);
@@ -495,22 +498,30 @@ fn every_reachable_start_len_boundary() {
 
             let mut b = ByteRingBuf::with_capacity(cap);
             assert_eq!(b.capacity(), cap, "with_capacity({cap}) rounded down");
-            for (i, slot) in b.writable().iter_mut().enumerate() {
-                *slot = pat(i);
+            for (i, slot) in b.spare_capacity_mut().iter_mut().enumerate() {
+                slot.write(pat(i));
             }
-            b.commit(cap);
+            // SAFETY: the loop above initialized every spare slot in the
+            // mapping, and `cap` is exactly the capacity.
+            unsafe { b.set_len(cap) };
             assert_contents_eq(
                 b.as_slice(),
                 &initial,
                 &format!("initial fill at start = {start}, len = {len}"),
             );
 
-            b.consume(start);
+            for _ in 0..start {
+                assert!(b.pop_front().is_some());
+            }
             let current = b.len();
             if len > current {
-                b.commit(len - current);
+                // SAFETY: the initial fill initialized every physical slot, so
+                // the newly published suffix already holds valid bytes.
+                unsafe { b.set_len(len) };
             } else {
-                b.consume(current - len);
+                for _ in 0..(current - len) {
+                    assert!(b.pop_front().is_some());
+                }
             }
 
             assert_eq!(b.len(), len, "start = {start}, len = {len}");
@@ -537,10 +548,10 @@ fn every_reachable_start_len_boundary() {
                 ),
             );
 
-            let spare = b.writable().len();
+            let spare = b.spare_capacity_mut().len();
             assert_eq!(spare, cap - len, "start = {start}, len = {len}");
-            for slot in b.writable() {
-                *slot = 0xEE;
+            for slot in b.spare_capacity_mut() {
+                slot.write(0xEE);
             }
             assert_contents_eq(
                 b.as_slice(),
@@ -550,13 +561,15 @@ fn every_reachable_start_len_boundary() {
                 ),
             );
 
-            // Committing the whole writable span must produce exactly the old
+            // Publishing the whole spare span must produce exactly the old
             // readable bytes followed by the fill, in ring order.
-            b.commit(spare);
+            // SAFETY: every slot up to `cap` is initialized: the live prefix
+            // by the initial fill and the rest by the loop above.
+            unsafe { b.set_len(cap) };
             assert_eq!(b.len(), cap, "start = {start}, len = {len}");
             assert_eq!(b.capacity(), cap, "start = {start}, len = {len}");
             assert!(
-                b.writable().is_empty(),
+                b.spare_capacity_mut().is_empty(),
                 "full buffer still reports spare bytes at start = {start}, len = {len}",
             );
             assert_contents_eq(

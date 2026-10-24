@@ -1,8 +1,9 @@
 //! Unix mirrored mapping backend.
 //!
-//! A `Mapping` reserves `2 * cap` bytes of address space and maps a single
-//! `cap`-byte shared-memory object into both halves of that reservation, so
-//! the two views alias the same physical pages.
+//! [`map`] reserves `2 * bytes` bytes of address space and maps a single
+//! `bytes`-byte shared-memory object into both halves of that reservation, so
+//! the two views alias the same physical pages. [`unmap`] releases such a
+//! reservation.
 
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -80,9 +81,10 @@ pub(crate) fn granularity() -> Result<usize, AllocError> {
 
 /// Returns the current process id.
 ///
-/// `Mapping` records and checks the pid only in debug builds; the macOS/BSD
-/// `shm` backing object also mixes it into the shared-memory name in every
-/// build. Linux release builds never call it, hence the `dead_code` allowance.
+/// [`crate::mapping::Mapping`] records and checks the pid only in debug builds;
+/// the macOS/BSD `shm` backing object also mixes it into the shared-memory name
+/// in every build. Linux release builds never call it, hence the `dead_code`
+/// allowance.
 #[allow(dead_code)]
 pub(crate) fn current_pid() -> u32 {
     // SAFETY: `getpid` has no preconditions.
@@ -121,207 +123,140 @@ fn errno() -> i32 {
     unsafe { *libc::__error() }
 }
 
-/// Unmaps a reservation created by `Mapping::new`.
-fn unmap(base: NonNull<u8>, len: usize) {
-    // SAFETY: `base` is the start of a live mapping of `len` bytes owned by
-    // the caller. Unmapping it invalidates no Rust references, because
-    // `Mapping` only ever hands out raw pointers and its `Drop` runs only
-    // after every borrow of `self` has ended.
+/// Releases a reservation created by [`map`].
+///
+/// `bytes` is the full length of the reservation, i.e. twice the length of one
+/// view.
+///
+/// # Safety
+///
+/// `base` must be the pointer returned by a successful [`map`] call with a view
+/// length of `bytes / 2`, that reservation must still be live, and it must not
+/// be released more than once. No Rust reference into the mapping may outlive
+/// the call.
+pub(crate) unsafe fn unmap(base: NonNull<u8>, bytes: usize) {
+    // SAFETY: the caller guarantees that `base` starts a live `bytes`-byte
+    // reservation created by `map`.
     unsafe {
-        libc::munmap(base.as_ptr().cast(), len);
+        libc::munmap(base.as_ptr().cast(), bytes);
     }
 }
 
-/// A `2 * cap` byte reservation whose two `cap`-byte halves map the same
-/// shared-memory object.
+/// Reserves `2 * bytes` bytes and maps one `bytes`-byte shared-memory object
+/// into both halves.
 ///
-/// # Aliasing
-///
-/// `base[0..cap]` and `base[cap..2 * cap]` are two virtual views of the same
-/// bytes: a write through either view is immediately visible through the
-/// other. The mapping is exclusively owned by this value, and callers must
-/// not materialize overlapping `&mut` slices across the two views. The ring
-/// buffer only ever exposes one contiguous span at a time, or spans that are
-/// disjoint in the logical buffer even though their virtual addresses alias.
-pub(crate) struct Mapping {
-    base: NonNull<u8>,
-    cap: usize,
-    #[cfg(debug_assertions)]
-    pid: u32,
-}
-
-impl Mapping {
-    /// Creates the zero-capacity sentinel used by an empty [`ByteRingBuf`].
-    ///
-    /// It owns no address space; [`Drop`] is a no-op for it. The dangling
-    /// pointer is never dereferenced because the buffer's capacity is zero.
-    pub(crate) fn empty() -> Self {
-        Self {
-            base: NonNull::dangling(),
-            cap: 0,
-            #[cfg(debug_assertions)]
-            pid: current_pid(),
-        }
+/// `bytes` must be non-zero and a multiple of [`granularity`]. The backing
+/// object is zero-filled by the kernel. The caller owns the returned
+/// reservation and must eventually pass it to [`unmap`].
+pub(crate) fn map(bytes: usize) -> Result<NonNull<u8>, AllocError> {
+    let gran = granularity()?;
+    if bytes == 0 || bytes % gran != 0 {
+        return Err(AllocError::os(libc::EINVAL));
     }
+    let total = bytes.checked_mul(2).ok_or(AllocError::os(libc::EINVAL))?;
 
-    /// Creates a mirrored mapping of `cap` bytes.
-    ///
-    /// `cap` must be non-zero and a multiple of [`granularity`]. The backing
-    /// object is zero-filled by the kernel.
-    pub(crate) fn new(cap: usize) -> Result<Self, AllocError> {
-        let gran = granularity()?;
-        if cap == 0 || cap % gran != 0 {
-            return Err(AllocError::os(libc::EINVAL));
+    // SAFETY: A fresh anonymous reservation is requested; `total` is checked
+    // and the result is compared against `MAP_FAILED` below. The address is
+    // only a hint and may be null.
+    let raw = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            total,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED {
+        return Err(AllocError::os(errno()));
+    }
+    let Some(base) = NonNull::new(raw.cast::<u8>()) else {
+        // A successful mmap at address 0 is still ours to release.
+        // SAFETY: `raw` (null) is the reservation start and `total` its exact
+        // length.
+        unsafe {
+            libc::munmap(raw, total);
         }
-        let total = cap.checked_mul(2).ok_or(AllocError::os(libc::EINVAL))?;
+        return Err(AllocError::os(libc::EINVAL));
+    };
 
-        // SAFETY: A fresh anonymous reservation is requested; `total` is
-        // checked and the result is compared against `MAP_FAILED` below.
-        // The address is only a hint and may be null.
-        let raw = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                total,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(AllocError::os(errno()));
+    let fd = match backing::create(bytes) {
+        Ok(fd) => fd,
+        Err(err) => {
+            // SAFETY: `base` is the live reservation created above.
+            unsafe { unmap(base, total) };
+            return Err(err);
         }
-        let Some(base) = NonNull::new(raw.cast::<u8>()) else {
-            // A successful mmap at address 0 is still ours to release.
-            // SAFETY: `raw` (null) is the reservation start and `total` its
-            // exact length.
-            unsafe {
-                libc::munmap(raw, total);
-            }
-            return Err(AllocError::os(libc::EINVAL));
-        };
+    };
 
-        let fd = match backing::create(cap) {
-            Ok(fd) => fd,
-            Err(err) => {
-                unmap(base, total);
-                return Err(err);
-            }
-        };
-
-        // SAFETY: `fd` is an open shared-memory object owned by this function
-        // and `cap` fits `off_t` for every cap that `mmap` accepted.
-        if unsafe { libc::ftruncate(fd, cap as libc::off_t) } == -1 {
-            let code = errno();
-            unmap(base, total);
-            // SAFETY: `fd` is still open and owned by this function.
-            unsafe {
-                libc::close(fd);
-            }
-            return Err(AllocError::os(code));
-        }
-
-        // SAFETY: `base` is our `2 * cap` reservation and `MAP_FIXED` may only
-        // replace mappings we already own there. The first view is exactly
-        // `cap` bytes, matching the backing object's truncated size.
-        let first = unsafe {
-            libc::mmap(
-                base.as_ptr().cast(),
-                cap,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                fd,
-                0,
-            )
-        };
-        if first == libc::MAP_FAILED {
-            let code = errno();
-            unmap(base, total);
-            // SAFETY: `fd` is still open and owned by this function.
-            unsafe {
-                libc::close(fd);
-            }
-            return Err(AllocError::os(code));
-        }
-
-        // SAFETY: `base.add(cap)` is the second, page-aligned half of our
-        // reservation. `MAP_FIXED` again cannot clobber another owner's pages.
-        let second = unsafe {
-            libc::mmap(
-                base.as_ptr().add(cap).cast(),
-                cap,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                fd,
-                0,
-            )
-        };
-        if second == libc::MAP_FAILED {
-            let code = errno();
-            unmap(base, total);
-            // SAFETY: `fd` is still open and owned by this function.
-            unsafe {
-                libc::close(fd);
-            }
-            return Err(AllocError::os(code));
-        }
-
-        // SAFETY: `fd` is open and owned by this function; the mappings keep
-        // the object alive after the descriptor is closed.
+    // SAFETY: `fd` is an open shared-memory object owned by this function and
+    // `bytes` fits `off_t` for every length that `mmap` accepted.
+    if unsafe { libc::ftruncate(fd, bytes as libc::off_t) } == -1 {
+        let code = errno();
+        // SAFETY: `base` is the live reservation created above.
+        unsafe { unmap(base, total) };
+        // SAFETY: `fd` is still open and owned by this function.
         unsafe {
             libc::close(fd);
         }
-
-        #[cfg(debug_assertions)]
-        let pid = current_pid();
-        Ok(Self {
-            base,
-            cap,
-            #[cfg(debug_assertions)]
-            pid,
-        })
+        return Err(AllocError::os(code));
     }
 
-    /// Returns the base address of the reservation.
-    ///
-    /// The `cap` bytes at the returned address and the `cap` bytes at
-    /// `base.add(cap)` alias the same memory. Callers must not create
-    /// references that overlap across the two views.
-    pub(crate) fn as_ptr(&self) -> *mut u8 {
-        self.base.as_ptr()
-    }
-
-    /// Returns the capacity of one view, in bytes.
-    pub(crate) fn len(&self) -> usize {
-        self.cap
-    }
-
-    /// Panics if this mapping is being used from a process other than the
-    /// one that created it.
-    #[cfg(debug_assertions)]
-    pub(crate) fn assert_process(&self) {
-        assert!(
-            self.pid == current_pid(),
-            "ByteRingBuf memory is being used in a different process; buffers are not fork-safe. Create the buffer after fork."
-        );
-    }
-
-    /// Corrupts the recorded pid so tests can exercise [`Self::assert_process`].
-    #[cfg(all(test, debug_assertions))]
-    pub(crate) fn poison_pid_for_test(&mut self) {
-        self.pid = current_pid().wrapping_add(1);
-    }
-}
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        if self.cap == 0 {
-            return;
+    // SAFETY: `base` is our `2 * bytes` reservation and `MAP_FIXED` may only
+    // replace mappings we already own there. The first view is exactly `bytes`
+    // bytes, matching the backing object's truncated size.
+    let first = unsafe {
+        libc::mmap(
+            base.as_ptr().cast(),
+            bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_FIXED,
+            fd,
+            0,
+        )
+    };
+    if first == libc::MAP_FAILED {
+        let code = errno();
+        // SAFETY: `base` is the live reservation created above.
+        unsafe { unmap(base, total) };
+        // SAFETY: `fd` is still open and owned by this function.
+        unsafe {
+            libc::close(fd);
         }
-        // `cap * 2` was checked when the mapping was created, so the length
-        // here matches the original reservation exactly.
-        unmap(self.base, self.cap * 2);
+        return Err(AllocError::os(code));
     }
+
+    // SAFETY: `base.add(bytes)` is the second, page-aligned half of our
+    // reservation. `MAP_FIXED` again cannot clobber another owner's pages.
+    let second = unsafe {
+        libc::mmap(
+            base.as_ptr().add(bytes).cast(),
+            bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_FIXED,
+            fd,
+            0,
+        )
+    };
+    if second == libc::MAP_FAILED {
+        let code = errno();
+        // SAFETY: `base` is the live reservation created above.
+        unsafe { unmap(base, total) };
+        // SAFETY: `fd` is still open and owned by this function.
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(AllocError::os(code));
+    }
+
+    // SAFETY: `fd` is open and owned by this function; the mappings keep the
+    // object alive after the descriptor is closed.
+    unsafe {
+        libc::close(fd);
+    }
+
+    Ok(base)
 }
 
 #[cfg(test)]
@@ -332,42 +267,5 @@ mod tests {
     fn granularity_is_a_power_of_two() {
         let g = granularity().unwrap();
         assert!(g.is_power_of_two(), "granularity {g}");
-    }
-
-    #[test]
-    fn two_views_alias_the_same_pages() {
-        let cap = granularity().unwrap();
-        let m = Mapping::new(cap).unwrap();
-        assert_eq!(m.len(), cap);
-        unsafe {
-            *m.as_ptr() = 0xAB;
-            assert_eq!(*m.as_ptr().add(cap), 0xAB);
-            *m.as_ptr().add(cap + 3) = 0xCD;
-            assert_eq!(*m.as_ptr().add(3), 0xCD);
-        }
-    }
-
-    #[test]
-    fn mapping_is_zeroed() {
-        let cap = granularity().unwrap();
-        let m = Mapping::new(cap).unwrap();
-        let bytes = unsafe { core::slice::from_raw_parts(m.as_ptr(), cap) };
-        assert!(bytes.iter().all(|&b| b == 0));
-    }
-
-    #[test]
-    fn mapping_rejects_invalid_lengths() {
-        assert!(Mapping::new(0).is_err());
-        let g = granularity().unwrap();
-        assert!(Mapping::new(g + 1).is_err());
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn pid_mismatch_panics() {
-        let mut m = Mapping::new(granularity().unwrap()).unwrap();
-        m.poison_pid_for_test();
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.assert_process()));
-        assert!(got.is_err());
     }
 }

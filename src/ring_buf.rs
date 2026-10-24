@@ -1,58 +1,54 @@
 //! Mirrored ring buffer storage, spans, and capacity management.
 
-use core::fmt;
-use core::ops::{Deref, DerefMut};
-use core::ptr::NonNull;
+use core::mem::{MaybeUninit, align_of, needs_drop, size_of};
+use core::ptr;
 use core::slice;
 
-use crate::IntoIter;
 use crate::TryReserveError;
-use crate::os::{Mapping, granularity};
+use crate::mapping::Mapping;
+use crate::os::granularity;
 
-/// Half of `isize::MAX`: the hard ceiling on the capacity of one mapping view.
+/// Half of `isize::MAX`: the hard ceiling on the byte capacity of one mapping
+/// view.
 ///
 /// A mirrored mapping reserves two views, so a capacity of at most half of
-/// `isize::MAX` keeps every pointer offset within `isize::MAX`. The effective
-/// limit for a platform is this value rounded down to its granularity, which
-/// is what [`ByteRingBuf::round_up`] enforces.
-const MAX_CAPACITY: usize = isize::MAX as usize / 2;
+/// `isize::MAX` keeps every pointer offset within `isize::MAX`.
+const MAX_BYTES: usize = isize::MAX as usize / 2;
 
-/// A growable byte ring buffer backed by a twice-mapped region of memory.
+/// A growable ring buffer backed by a twice-mapped region of memory.
 ///
-/// The readable bytes are always exposed as one contiguous slice through
+/// The readable elements are always exposed as one contiguous slice through
 /// [`as_slice`](Self::as_slice), even when the logical region crosses the end
 /// of the buffer, because the backing memory is mapped twice. Likewise,
-/// [`writable`](Self::writable) always exposes all spare capacity as one
-/// contiguous mutable slice.
+/// [`spare_capacity_mut`](Self::spare_capacity_mut) exposes every spare slot as
+/// one contiguous `MaybeUninit` slice.
 ///
-/// Capacity is either zero or a multiple of the platform granularity returned
-/// by [`capacity_granularity`](Self::capacity_granularity); constructors and
-/// growth round requests up to that granularity. A newly created buffer
-/// allocates nothing unless its capacity is non-zero.
+/// Capacity is expressed in elements. For non-zero-sized element types it is
+/// either zero or large enough that the byte capacity is a multiple of both
+/// [`capacity_granularity`](Self::capacity_granularity) and
+/// `size_of::<T>()`; constructors and growth round requests up accordingly.
+/// Zero-sized element types never allocate and report `usize::MAX` capacity.
 ///
 /// A buffer must be created and used in the same process. Debug builds record
 /// the creating process id and panic when data is accessed from another
 /// process; release builds omit that check.
-pub struct ByteRingBuf {
-    mapping: Mapping,
-    start: usize,
-    len: usize,
+pub struct RingBuf<T> {
+    mapping: Mapping<T>,
+    start: usize, // element index
+    len: usize,   // elements
 }
 
-// SAFETY: `ByteRingBuf` uniquely owns its mapping, and every mutation requires
-// `&mut self`, so moving it to another thread moves the only owner of the
-// backing memory. The mapping contains no thread-affine state.
-unsafe impl Send for ByteRingBuf {}
+impl<T> RingBuf<T> {
+    /// The size of one element in bytes.
+    const SIZE: usize = size_of::<T>();
+    /// The alignment of one element in bytes.
+    const ALIGN: usize = align_of::<T>();
 
-// SAFETY: `&ByteRingBuf` only exposes reads of initialized bytes (`as_slice`) and
-// metadata (`len`, `capacity`, `is_empty`, `is_full`, `capacity_granularity`);
-// all writes and all state changes require `&mut self`. Sharing the buffer
-// between threads therefore cannot produce unsynchronized writes or data
-// races without `&mut ByteRingBuf`, which the borrow checker already excludes.
-unsafe impl Sync for ByteRingBuf {}
-
-impl ByteRingBuf {
-    /// Creates an empty `ByteRingBuf` with capacity zero and no allocation.
+    /// Creates an empty buffer with capacity zero and no allocation.
+    ///
+    /// For a zero-sized `T` the capacity is `usize::MAX`, but no memory is
+    /// mapped.
+    #[allow(clippy::new_without_default)] // `Default` arrives with the trait task
     pub fn new() -> Self {
         Self {
             mapping: Mapping::empty(),
@@ -61,36 +57,38 @@ impl ByteRingBuf {
         }
     }
 
-    /// Creates an empty `ByteRingBuf` with capacity for at least `capacity` bytes.
+    /// Creates an empty buffer with capacity for at least `capacity` elements.
     ///
-    /// The capacity is rounded up to a multiple of
-    /// [`capacity_granularity`](Self::capacity_granularity); a `capacity` of
-    /// zero performs no allocation.
+    /// The capacity is rounded up so that the byte capacity is a multiple of
+    /// both [`capacity_granularity`](Self::capacity_granularity) and
+    /// `size_of::<T>()`; a `capacity` of zero performs no allocation.
     ///
     /// # Panics
     ///
     /// Panics if the requested capacity overflows the maximum supported
-    /// capacity or if the operating system refuses the mapping.
+    /// capacity, if the element alignment exceeds the platform granularity, or
+    /// if the operating system refuses the mapping.
     pub fn with_capacity(capacity: usize) -> Self {
         Self::try_with_capacity(capacity).unwrap_or_else(|err| panic!("{err}"))
     }
 
-    /// Creates an empty `ByteRingBuf` with capacity for at least `capacity` bytes.
+    /// Creates an empty buffer with capacity for at least `capacity` elements.
     ///
     /// This is the fallible form of [`with_capacity`](Self::with_capacity).
     /// A `capacity` of zero performs no allocation and cannot fail.
     ///
     /// # Errors
     ///
-    /// Returns [`TryReserveError`] if `capacity` overflows the maximum
-    /// supported capacity or if the operating system cannot provide the
-    /// mirrored mapping (including unsupported platforms).
+    /// Returns [`TryReserveError`] if the requested capacity overflows the
+    /// maximum supported capacity, if `align_of::<T>()` exceeds the platform
+    /// granularity, or if the operating system cannot provide the mirrored
+    /// mapping (including unsupported platforms).
     pub fn try_with_capacity(capacity: usize) -> Result<Self, TryReserveError> {
-        if capacity == 0 {
+        if capacity == 0 || Self::SIZE == 0 {
+            // `Mapping::empty` carries `usize::MAX` for zero-sized types.
             return Ok(Self::new());
         }
-        let gran = granularity()?;
-        let cap = Self::round_up(capacity, gran)?;
+        let cap = Self::checked_capacity(capacity)?;
         let mapping = Mapping::new(cap)?;
         Ok(Self {
             mapping,
@@ -99,28 +97,29 @@ impl ByteRingBuf {
         })
     }
 
-    /// Returns the number of readable bytes.
+    /// Returns the number of readable elements.
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// Returns the total number of bytes the buffer can hold.
+    /// Returns the total number of elements the buffer can hold.
     #[inline]
     pub fn capacity(&self) -> usize {
         self.mapping.len()
     }
 
-    /// Returns `true` if the buffer contains no readable bytes.
+    /// Returns `true` if the buffer contains no readable elements.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Returns `true` if the number of readable bytes equals the capacity.
+    /// Returns `true` if the number of readable elements equals the capacity.
     ///
     /// An empty zero-capacity buffer is considered full, matching the
-    /// `len == capacity` definition used by `VecDeque`.
+    /// `len == capacity` definition used by `VecDeque`. A zero-sized-type
+    /// buffer is full only at `len == usize::MAX`.
     #[inline]
     pub fn is_full(&self) -> bool {
         self.len == self.mapping.len()
@@ -128,9 +127,10 @@ impl ByteRingBuf {
 
     /// Returns the allocation granularity used for mirrored mappings.
     ///
-    /// Capacities are always zero or a multiple of this value. It is queried
-    /// from the operating system (the page size on Unix, the allocation
-    /// granularity on Windows) and cached after the first call.
+    /// For non-zero-sized element types the byte capacity of a mapping is a
+    /// multiple of this value. It is queried from the operating system (the
+    /// page size on Unix, the allocation granularity on Windows) and cached
+    /// after the first call.
     ///
     /// # Panics
     ///
@@ -143,186 +143,96 @@ impl ByteRingBuf {
         })
     }
 
-    /// Returns all readable bytes as one contiguous slice.
+    /// Returns all readable elements as one contiguous slice.
     ///
-    /// The slice is empty when [`is_empty`](Self::is_empty) is true.
+    /// The slice is empty when [`is_empty`](Self::is_empty) is true. This
+    /// method has no branch on `len` in release builds; only the debug-only
+    /// process check runs before the slice is built.
     #[inline]
-    pub fn as_slice(&self) -> &[u8] {
+    pub fn as_slice(&self) -> &[T] {
         self.assert_process();
-        let start = self.start;
-        let len = self.len;
-        if len == 0 {
-            return &[];
-        }
-        // SAFETY: `mapping` owns a live `2 * cap` byte mapping, and the
-        // invariants `start < cap` and `len <= cap` put the whole span
-        // `start .. start + len` inside it (a span crossing `cap` is covered
-        // by the second, aliasing view). Every byte is initialized: the
-        // kernel zeroes the backing object and only `&mut` methods write to
-        // it.
-        unsafe { slice::from_raw_parts(self.mapping.as_ptr().add(start), len) }
+        // SAFETY: `mapping` owns a live `2 * cap * size_of::<T>()` byte
+        // mapping, and the invariants `start < cap` and `len <= cap` put the
+        // whole span `start .. start + len` inside it (a span crossing `cap`
+        // is covered by the second, aliasing view). Every element in the span
+        // is initialized; spare slots are only ever exposed as
+        // `MaybeUninit`. For a zero-capacity or zero-sized buffer the dangling
+        // base is non-null and properly aligned for `T`, and the span is empty.
+        unsafe { slice::from_raw_parts(self.mapping.as_ptr().add(self.start), self.len) }
     }
 
-    /// Returns all readable bytes as one contiguous mutable slice.
+    /// Returns all readable elements as one contiguous mutable slice.
     ///
-    /// The slice is empty when [`is_empty`](Self::is_empty) is true.
+    /// The slice is empty when [`is_empty`](Self::is_empty) is true. As with
+    /// [`as_slice`](Self::as_slice), release builds have no branch on `len`.
     #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
         self.assert_process();
-        let start = self.start;
-        let len = self.len;
-        if len == 0 {
-            // SAFETY: a dangling, properly aligned pointer with length zero is
-            // a valid empty slice; it is never dereferenced.
-            return unsafe { slice::from_raw_parts_mut(NonNull::<u8>::dangling().as_ptr(), 0) };
-        }
         // SAFETY: as in `as_slice`, the span lies entirely inside the live
         // mirrored mapping and is initialized. `&mut self` guarantees this is
-        // the only live reference to those bytes.
-        unsafe { slice::from_raw_parts_mut(self.mapping.as_ptr().add(start), len) }
+        // the only live reference to those elements.
+        unsafe { slice::from_raw_parts_mut(self.mapping.as_ptr().add(self.start), self.len) }
     }
 
-    /// Returns an iterator over the readable bytes in logical order.
-    #[inline]
-    pub fn iter(&self) -> slice::Iter<'_, u8> {
-        self.as_slice().iter()
-    }
-
-    /// Returns a mutable iterator over the readable bytes in logical order.
-    #[inline]
-    pub fn iter_mut(&mut self) -> slice::IterMut<'_, u8> {
-        self.as_mut_slice().iter_mut()
-    }
-
-    /// Returns a reference to the front byte, or `None` if the buffer is
-    /// empty.
-    #[inline]
-    pub fn front(&self) -> Option<&u8> {
-        self.assert_process();
-        let index = self.get_index(0)?;
-        // SAFETY: `get_index` only returns an index for a readable byte, so the
-        // buffer has a live mapping and `index < cap`. The reference borrows
-        // `self`, which keeps the mapping alive.
-        Some(unsafe { &*self.base_ptr().add(index) })
-    }
-
-    /// Returns a reference to the back byte, or `None` if the buffer is empty.
-    #[inline]
-    pub fn back(&self) -> Option<&u8> {
-        self.assert_process();
-        let index = self.get_index(self.len.checked_sub(1)?)?;
-        // SAFETY: as in `front`; `get_index` guarantees a readable byte in the
-        // live mapping.
-        Some(unsafe { &*self.base_ptr().add(index) })
-    }
-
-    /// Returns a mutable reference to the front byte, or `None` if the buffer
-    /// is empty.
-    #[inline]
-    pub fn front_mut(&mut self) -> Option<&mut u8> {
-        self.assert_process();
-        let index = self.get_index(0)?;
-        // SAFETY: `get_index` only returns an index for a readable byte in the
-        // live mapping. `&mut self` makes this the only live reference to it.
-        Some(unsafe { &mut *self.base_ptr().add(index) })
-    }
-
-    /// Returns a mutable reference to the back byte, or `None` if the buffer is
-    /// empty.
-    #[inline]
-    pub fn back_mut(&mut self) -> Option<&mut u8> {
-        self.assert_process();
-        let index = self.get_index(self.len.checked_sub(1)?)?;
-        // SAFETY: as in `front_mut`; `get_index` guarantees a readable byte in
-        // the live mapping and `&mut self` is exclusive.
-        Some(unsafe { &mut *self.base_ptr().add(index) })
-    }
-
-    /// Returns a reference to the byte at `index`, or `None` if `index` is
-    /// greater than or equal to [`len`](Self::len).
-    #[inline]
-    pub fn get(&self, index: usize) -> Option<&u8> {
-        self.assert_process();
-        let index = self.get_index(index)?;
-        // SAFETY: `get_index` guarantees the byte is readable and lives inside
-        // the mapping owned by `self`.
-        Some(unsafe { &*self.base_ptr().add(index) })
-    }
-
-    /// Returns a mutable reference to the byte at `index`, or `None` if `index`
-    /// is greater than or equal to [`len`](Self::len).
-    #[inline]
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut u8> {
-        self.assert_process();
-        let index = self.get_index(index)?;
-        // SAFETY: `get_index` guarantees the byte is readable and lives inside
-        // the mapping owned by `self`; `&mut self` is exclusive.
-        Some(unsafe { &mut *self.base_ptr().add(index) })
-    }
-
-    /// Returns all spare capacity as one contiguous mutable slice.
+    /// Returns all spare slots as one contiguous slice of `MaybeUninit<T>`.
     ///
-    /// The slice is empty when the buffer [`is_full`](Self::is_full). Bytes
-    /// written into it remain unreadable until they are made visible with
-    /// [`commit`](Self::commit).
+    /// The length is `capacity() - len()`, and the slice is empty when the
+    /// buffer [`is_full`](Self::is_full). A caller may initialize any prefix
+    /// with [`MaybeUninit::write`] and then publish it with [`set_len`]
+    /// (`Self::set_len`). Slots that are written but not published remain
+    /// unpublished spare capacity, and overwriting them later is fine.
     #[inline]
-    pub fn writable(&mut self) -> &mut [u8] {
+    pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
         self.assert_process();
-        let cap = self.mapping.len();
-        let spare = cap - self.len;
-        if spare == 0 {
-            // SAFETY: a dangling, properly aligned pointer with length zero is
-            // a valid empty slice; it is never dereferenced.
-            return unsafe { slice::from_raw_parts_mut(NonNull::<u8>::dangling().as_ptr(), 0) };
-        }
+        let spare = self.mapping.len() - self.len;
         let index = self.write_index();
         // SAFETY: `index` is `start + len` reduced modulo `cap`, so it is
         // within `0..cap`; `spare` is `cap - len`, and
         // `index + spare <= start + cap <= 2 * cap`, which is inside the live
-        // mirrored mapping. The bytes are initialized and `&mut self` makes
-        // this the only live reference.
-        unsafe { slice::from_raw_parts_mut(self.mapping.as_ptr().add(index), spare) }
-    }
-
-    /// Makes the first `n` bytes written through [`writable`](Self::writable)
-    /// readable.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n` is greater than the spare capacity at the time of the
-    /// call.
-    #[inline]
-    pub fn commit(&mut self, n: usize) {
-        self.assert_process();
-        let spare = self.mapping.len() - self.len;
-        assert!(
-            n <= spare,
-            "cannot commit {n} bytes when only {spare} spare bytes remain"
-        );
-        self.len += n;
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-    }
-
-    /// Discards the first `n` readable bytes without moving any data.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n` is greater than [`len`](Self::len).
-    #[inline]
-    pub fn consume(&mut self, n: usize) {
-        self.assert_process();
-        assert!(
-            n <= self.len,
-            "cannot consume {n} bytes from a buffer holding {} bytes",
-            self.len
-        );
-        self.start += n;
-        if self.start >= self.mapping.len() {
-            self.start -= self.mapping.len();
+        // mirrored mapping. The slots are spare and therefore uninitialized,
+        // which is exactly what `MaybeUninit<T>` permits. For a zero-sized
+        // `T` the pointer is dangling but aligned and every element is
+        // zero-sized, so a slice of any length is valid. `&mut self` makes
+        // this the only live reference to the spare region.
+        unsafe {
+            slice::from_raw_parts_mut(
+                self.mapping.as_ptr().add(index).cast::<MaybeUninit<T>>(),
+                spare,
+            )
         }
-        self.len -= n;
-        if self.len == 0 {
+    }
+
+    /// Sets the number of readable elements, publishing or abandoning slots.
+    ///
+    /// Growing requires the first `new_len - len` spare slots to hold
+    /// initialized `T` values, for example after writing through
+    /// [`spare_capacity_mut`](Self::spare_capacity_mut). For a zero-sized `T`,
+    /// growing requires `T` to be inhabited; every value of a zero-sized `T`
+    /// is then the same value.
+    ///
+    /// Shrinking does **not** drop the abandoned elements; they leak, exactly
+    /// as they do with [`Vec::set_len`]. [`truncate`](Self::truncate),
+    /// [`clear`](Self::clear), and the dropping operations are the safe forms.
+    ///
+    /// # Safety
+    ///
+    /// `new_len` must be at most [`capacity`](Self::capacity). If
+    /// `new_len > len`, every newly published slot must contain an initialized
+    /// value of `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `new_len` is greater than the capacity.
+    #[inline]
+    pub unsafe fn set_len(&mut self, new_len: usize) {
+        self.assert_process();
+        let cap = self.mapping.len();
+        assert!(
+            new_len <= cap,
+            "cannot set length to {new_len} when capacity is {cap}"
+        );
+        self.len = new_len;
+        if new_len == 0 {
             self.start = 0;
         }
         #[cfg(debug_assertions)]
@@ -333,9 +243,10 @@ impl ByteRingBuf {
     ///
     /// # Panics
     ///
-    /// Panics if growing overflows the maximum supported capacity or if the
-    /// operating system refuses the new mapping.
-    pub fn push_back(&mut self, value: u8) {
+    /// Panics if growing overflows the maximum supported capacity, if the
+    /// element alignment exceeds the platform granularity, or if the operating
+    /// system refuses the new mapping.
+    pub fn push_back(&mut self, value: T) {
         self.assert_process();
         if self.is_full() {
             self.reserve(1);
@@ -349,9 +260,10 @@ impl ByteRingBuf {
     ///
     /// # Panics
     ///
-    /// Panics if growing overflows the maximum supported capacity or if the
-    /// operating system refuses the new mapping.
-    pub fn push_front(&mut self, value: u8) {
+    /// Panics if growing overflows the maximum supported capacity, if the
+    /// element alignment exceeds the platform granularity, or if the operating
+    /// system refuses the new mapping.
+    pub fn push_front(&mut self, value: T) {
         self.assert_process();
         if self.is_full() {
             self.reserve(1);
@@ -361,56 +273,34 @@ impl ByteRingBuf {
         self.debug_assert_invariants();
     }
 
-    /// Appends `value` to the back of the buffer and returns a mutable
-    /// reference to the stored byte, growing if the buffer is full.
-    ///
-    /// # Panics
-    ///
-    /// Panics if growing overflows the maximum supported capacity or if the
-    /// operating system refuses the new mapping.
-    pub fn push_back_mut(&mut self, value: u8) -> &mut u8 {
-        self.assert_process();
-        if self.is_full() {
-            self.reserve(1);
-        }
-        // `write_back` runs the debug invariant check before returning the
-        // borrow, so the check cannot be repeated here.
-        self.write_back(value)
-    }
-
-    /// Prepends `value` to the front of the buffer and returns a mutable
-    /// reference to the stored byte, growing if the buffer is full.
-    ///
-    /// # Panics
-    ///
-    /// Panics if growing overflows the maximum supported capacity or if the
-    /// operating system refuses the new mapping.
-    pub fn push_front_mut(&mut self, value: u8) -> &mut u8 {
-        self.assert_process();
-        if self.is_full() {
-            self.reserve(1);
-        }
-        // `write_front` runs the debug invariant check before returning the
-        // borrow, so the check cannot be repeated here.
-        self.write_front(value)
-    }
-
-    /// Removes and returns the front byte, or `None` if the buffer is empty.
-    pub fn pop_front(&mut self) -> Option<u8> {
+    /// Removes and returns the front element, or `None` if the buffer is
+    /// empty.
+    #[allow(clippy::uninit_assumed_init)] // sound for an inhabited ZST; see the SAFETY note below
+    pub fn pop_front(&mut self) -> Option<T> {
         self.assert_process();
         if self.len == 0 {
             #[cfg(debug_assertions)]
             self.debug_assert_invariants();
             return None;
         }
-        let index = self.start;
-        // SAFETY: `len > 0` implies a live mapping, and `start < cap`; the byte
-        // is initialized.
-        let value = unsafe { *self.base_ptr().add(index) };
-        self.start += 1;
-        if self.start >= self.mapping.len() {
-            self.start -= self.mapping.len();
-        }
+        let value = if Self::SIZE == 0 {
+            // SAFETY: `len > 0` and `T` is a zero-sized type. A safe push or a
+            // caller of `set_len` growing the length proved that `T` is
+            // inhabited, and every inhabited zero-sized type has exactly one
+            // value, so `assume_init` produces it without touching memory.
+            unsafe { MaybeUninit::<T>::uninit().assume_init() }
+        } else {
+            let index = self.start;
+            // SAFETY: `len > 0` implies a live mapping, `start < cap`, and the
+            // element at `start` is initialized. `ptr::read` moves it out and
+            // leaves the slot spare without running its destructor.
+            let value = unsafe { self.mapping.as_ptr().add(index).read() };
+            self.start += 1;
+            if self.start >= self.mapping.len() {
+                self.start -= self.mapping.len();
+            }
+            value
+        };
         self.len -= 1;
         if self.len == 0 {
             self.start = 0;
@@ -420,8 +310,9 @@ impl ByteRingBuf {
         Some(value)
     }
 
-    /// Removes and returns the back byte, or `None` if the buffer is empty.
-    pub fn pop_back(&mut self) -> Option<u8> {
+    /// Removes and returns the back element, or `None` if the buffer is empty.
+    #[allow(clippy::uninit_assumed_init)] // sound for an inhabited ZST; see `pop_front`
+    pub fn pop_back(&mut self) -> Option<T> {
         self.assert_process();
         if self.len == 0 {
             #[cfg(debug_assertions)]
@@ -429,12 +320,19 @@ impl ByteRingBuf {
             return None;
         }
         self.len -= 1;
-        let index = self.start + self.len;
-        // SAFETY: after the decrement, `index = start + len` is the physical
-        // index of the old back byte. `start < cap` and `len < cap`, so
-        // `index < 2 * cap`, which the mirrored mapping covers, and the
-        // mirrored byte is initialized.
-        let value = unsafe { *self.base_ptr().add(index) };
+        let value = if Self::SIZE == 0 {
+            // SAFETY: as in `pop_front`; the length before the decrement was
+            // non-zero and proves `T` inhabited.
+            unsafe { MaybeUninit::<T>::uninit().assume_init() }
+        } else {
+            let index = self.start + self.len;
+            // SAFETY: after the decrement, `index = start + len` is the
+            // physical index of the old back element. `start < cap` and
+            // `len < cap`, so `index < 2 * cap`, which the mirrored mapping
+            // covers, and the mirrored element is initialized. `ptr::read`
+            // moves it out without dropping it.
+            unsafe { self.mapping.as_ptr().add(index).read() }
+        };
         if self.len == 0 {
             self.start = 0;
         }
@@ -443,138 +341,106 @@ impl ByteRingBuf {
         Some(value)
     }
 
-    /// Appends `value` to the back of the buffer, growing if needed, and
-    /// returns a mutable reference to the stored byte.
-    ///
-    /// Returns `Err(value)` if growing fails, leaving the buffer unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(value)` if the capacity needed for the push overflows the
-    /// maximum supported capacity or the operating system refuses the new
-    /// mapping. In that case the buffer contents and capacity are unchanged.
-    pub fn try_push_back(&mut self, value: u8) -> Result<&mut u8, u8> {
-        self.assert_process();
-        if self.is_full() && self.try_reserve(1).is_err() {
-            #[cfg(debug_assertions)]
-            self.debug_assert_invariants();
-            return Err(value);
-        }
-        Ok(self.write_back(value))
-    }
-
-    /// Prepends `value` to the front of the buffer, growing if needed, and
-    /// returns a mutable reference to the stored byte.
-    ///
-    /// Returns `Err(value)` if growing fails, leaving the buffer unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(value)` if the capacity needed for the push overflows the
-    /// maximum supported capacity or the operating system refuses the new
-    /// mapping. In that case the buffer contents and capacity are unchanged.
-    pub fn try_push_front(&mut self, value: u8) -> Result<&mut u8, u8> {
-        self.assert_process();
-        if self.is_full() && self.try_reserve(1).is_err() {
-            #[cfg(debug_assertions)]
-            self.debug_assert_invariants();
-            return Err(value);
-        }
-        Ok(self.write_front(value))
-    }
-
-    /// Appends `value` to the back of the buffer without growing and returns a
-    /// mutable reference to the stored byte.
-    ///
-    /// Returns `Err(value)` if the buffer is full. This never allocates and
-    /// never changes [`capacity`](Self::capacity).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(value)` when [`is_full`](Self::is_full) is true; the
-    /// buffer is left unchanged.
-    pub fn try_push_back_within_capacity(&mut self, value: u8) -> Result<&mut u8, u8> {
-        self.assert_process();
-        if self.is_full() {
-            #[cfg(debug_assertions)]
-            self.debug_assert_invariants();
-            return Err(value);
-        }
-        Ok(self.write_back(value))
-    }
-
-    /// Prepends `value` to the front of the buffer without growing and returns
-    /// a mutable reference to the stored byte.
-    ///
-    /// Returns `Err(value)` if the buffer is full. This never allocates and
-    /// never changes [`capacity`](Self::capacity).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(value)` when [`is_full`](Self::is_full) is true; the
-    /// buffer is left unchanged.
-    pub fn try_push_front_within_capacity(&mut self, value: u8) -> Result<&mut u8, u8> {
-        self.assert_process();
-        if self.is_full() {
-            #[cfg(debug_assertions)]
-            self.debug_assert_invariants();
-            return Err(value);
-        }
-        Ok(self.write_front(value))
-    }
-
-    /// Appends every byte in `src` to the back of the buffer, growing if
-    /// needed.
-    ///
-    /// # Panics
-    ///
-    /// Panics if growing overflows the maximum supported capacity or if the
-    /// operating system refuses the new mapping.
-    pub fn extend_from_slice(&mut self, src: &[u8]) {
-        self.assert_process();
-        self.reserve(src.len());
-        self.writable()[..src.len()].copy_from_slice(src);
-        self.commit(src.len());
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-    }
-
-    /// Shortens the buffer to the first `len` readable bytes.
+    /// Shortens the buffer to the first `len` readable elements, dropping the
+    /// rest.
     ///
     /// Does nothing if `len` is greater than or equal to the current
     /// [`len`](Self::len). The mapping and capacity are retained. When `len` is
     /// zero the buffer becomes empty and `start` is reset to zero.
     pub fn truncate(&mut self, len: usize) {
         self.assert_process();
-        if len < self.len {
-            self.len = len;
-            if self.len == 0 {
-                self.start = 0;
+        if len >= self.len {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
+            return;
+        }
+        let old_start = self.start;
+        let old_len = self.len;
+        self.len = len;
+        if len == 0 {
+            self.start = 0;
+        }
+        self.drop_range(old_start + len, old_len - len);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+    }
+
+    /// Removes all readable elements, dropping them and keeping the mapping and
+    /// capacity.
+    pub fn clear(&mut self) {
+        self.truncate(0);
+    }
+
+    /// Drops the first `n` readable elements and advances the start index.
+    ///
+    /// This is the dropping prefix operation behind the optional `bytes`
+    /// integration's `Buf::advance`. It is safe because the first `n` elements
+    /// of a buffer with `n <= len` are initialized.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is greater than [`len`](Self::len).
+    pub(crate) fn drop_front(&mut self, n: usize) {
+        self.assert_process();
+        assert!(
+            n <= self.len,
+            "cannot drop {n} elements from a buffer holding {}",
+            self.len
+        );
+        if n == 0 {
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
+            return;
+        }
+        let old_start = self.start;
+        self.len -= n;
+        if self.len == 0 {
+            self.start = 0;
+        } else if Self::SIZE != 0 {
+            self.start += n;
+            if self.start >= self.mapping.len() {
+                self.start -= self.mapping.len();
             }
+        }
+        self.drop_range(old_start, n);
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+    }
+
+    /// Appends a clone of every element in `src` to the back of the buffer,
+    /// growing if needed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing overflows the maximum supported capacity, if the
+    /// element alignment exceeds the platform granularity, if the operating
+    /// system refuses the new mapping, or if `T::clone` panics. If a clone
+    /// panics, the elements cloned before it remain in the buffer.
+    pub fn extend_from_slice(&mut self, src: &[T])
+    where
+        T: Clone,
+    {
+        self.assert_process();
+        self.reserve(src.len());
+        for item in src {
+            self.push_back(item.clone());
         }
         #[cfg(debug_assertions)]
         self.debug_assert_invariants();
     }
 
-    /// Removes all readable bytes, keeping the mapping and capacity.
-    pub fn clear(&mut self) {
-        self.assert_process();
-        self.len = 0;
-        self.start = 0;
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-    }
-
-    /// Ensures capacity for at least `additional` more bytes.
+    /// Ensures capacity for at least `additional` more elements.
     ///
-    /// May reserve more than requested. Does nothing if the capacity is
-    /// already sufficient.
+    /// May reserve more than requested (growth doubles the capacity). Does
+    /// nothing if the capacity is already sufficient, and is a no-op for
+    /// zero-sized element types.
     ///
     /// # Panics
     ///
-    /// Panics if the request overflows the maximum supported capacity or if
-    /// the operating system refuses the new mapping. The previous contents and
-    /// capacity are preserved on failure.
+    /// Panics if the request overflows the maximum supported capacity, if the
+    /// element alignment exceeds the platform granularity, or if the operating
+    /// system refuses the new mapping. The previous contents and capacity are
+    /// preserved on failure.
     pub fn reserve(&mut self, additional: usize) {
         if let Err(err) = self.try_reserve(additional) {
             panic!("{err}");
@@ -583,18 +449,19 @@ impl ByteRingBuf {
         self.debug_assert_invariants();
     }
 
-    /// Ensures capacity for at least `additional` more bytes, returning an
+    /// Ensures capacity for at least `additional` more elements, returning an
     /// error instead of panicking.
     ///
-    /// May reserve more than requested. Does nothing if the capacity is
-    /// already sufficient. On failure the previous contents and capacity are
-    /// unchanged.
+    /// May reserve more than requested. Does nothing if the capacity is already
+    /// sufficient, and is a no-op for zero-sized element types. On failure the
+    /// previous contents and capacity are unchanged.
     ///
     /// # Errors
     ///
     /// Returns [`TryReserveError`] if the requested capacity overflows the
-    /// maximum supported capacity or if the operating system cannot provide
-    /// the new mapping.
+    /// maximum supported capacity, if the element alignment exceeds the
+    /// platform granularity, or if the operating system cannot provide the new
+    /// mapping.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
         self.assert_process();
         let result = self.try_reserve_impl(additional, false);
@@ -603,17 +470,18 @@ impl ByteRingBuf {
         result
     }
 
-    /// Ensures capacity for at least `additional` more bytes, asking for the
+    /// Ensures capacity for at least `additional` more elements, asking for the
     /// minimum capacity required.
     ///
-    /// Granularity rounding may still make the resulting capacity larger than
-    /// `len + additional`.
+    /// Byte-capacity rounding may still make the resulting capacity larger than
+    /// `len + additional`. It is a no-op for zero-sized element types.
     ///
     /// # Panics
     ///
-    /// Panics if the request overflows the maximum supported capacity or if
-    /// the operating system refuses the new mapping. The previous contents and
-    /// capacity are preserved on failure.
+    /// Panics if the request overflows the maximum supported capacity, if the
+    /// element alignment exceeds the platform granularity, or if the operating
+    /// system refuses the new mapping. The previous contents and capacity are
+    /// preserved on failure.
     pub fn reserve_exact(&mut self, additional: usize) {
         if let Err(err) = self.try_reserve_exact(additional) {
             panic!("{err}");
@@ -622,18 +490,19 @@ impl ByteRingBuf {
         self.debug_assert_invariants();
     }
 
-    /// Ensures capacity for at least `additional` more bytes, asking for the
+    /// Ensures capacity for at least `additional` more elements, asking for the
     /// minimum capacity required and returning an error instead of panicking.
     ///
-    /// Granularity rounding may still make the resulting capacity larger than
-    /// `len + additional`. On failure the previous contents and capacity are
-    /// unchanged.
+    /// Byte-capacity rounding may still make the resulting capacity larger than
+    /// `len + additional`. It is a no-op for zero-sized element types. On
+    /// failure the previous contents and capacity are unchanged.
     ///
     /// # Errors
     ///
     /// Returns [`TryReserveError`] if the requested capacity overflows the
-    /// maximum supported capacity or if the operating system cannot provide
-    /// the new mapping.
+    /// maximum supported capacity, if the element alignment exceeds the
+    /// platform granularity, or if the operating system cannot provide the new
+    /// mapping.
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
         self.assert_process();
         let result = self.try_reserve_impl(additional, true);
@@ -642,12 +511,14 @@ impl ByteRingBuf {
         result
     }
 
-    /// Shrinks the capacity to at least `max(len, min_capacity)`, rounded up
-    /// to the granularity.
+    /// Shrinks the capacity to at least `max(len, min_capacity)`, rounded up to
+    /// a valid element capacity.
     ///
     /// Shrinking is best effort: if the buffer is already at or below the
-    /// requested bound, or the operating system refuses the new mapping, the
-    /// current capacity is kept and the contents are unchanged.
+    /// requested bound, if rounding would not reduce the mapping, or if the
+    /// operating system refuses the new mapping, the current capacity is kept
+    /// and the contents are unchanged. It is a no-op for zero-sized element
+    /// types.
     pub fn shrink_to(&mut self, min_capacity: usize) {
         self.assert_process();
         let _ = self.try_shrink_to(min_capacity);
@@ -656,47 +527,50 @@ impl ByteRingBuf {
     }
 
     /// Shrinks the capacity as much as possible while keeping all readable
-    /// bytes.
+    /// elements.
     ///
-    /// This is equivalent to `shrink_to(0)` and, like it, is best effort.
+    /// This is equivalent to `shrink_to(0)` and, like it, is best effort and a
+    /// no-op for zero-sized element types.
     pub fn shrink_to_fit(&mut self) {
         self.shrink_to(0);
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
     }
 
     /// Asserts, in debug builds, that the mapping belongs to the current
     /// process.
     ///
-    /// A zero-capacity buffer owns no mapped address space and is not checked.
-    /// Release builds compile this check out entirely.
+    /// Zero-capacity and zero-sized buffers own no mapped address space and are
+    /// not checked. Release builds compile this check out entirely.
     #[inline]
     fn assert_process(&self) {
-        #[cfg(debug_assertions)]
-        if self.mapping.len() != 0 {
-            self.mapping.assert_process();
-        }
+        self.mapping.assert_process();
     }
 
     /// Asserts, in debug builds, that the core state invariants hold.
     ///
-    /// This runs after every public mutating method. The `push_*_mut` methods
-    /// cannot call it while returning their borrow, so [`write_back`] and
-    /// [`write_front`] run it before handing the slot back.
-    /// It checks that the mapped capacity is zero or a granularity multiple
-    /// and that `start`/`len` are in range.
+    /// This runs after every public mutating method. It checks that the mapping
+    /// geometry is valid for `T` and that `start`/`len` are in range.
     #[cfg(debug_assertions)]
     fn debug_assert_invariants(&self) {
         let cap = self.mapping.len();
-        if cap == 0 {
+        if Self::SIZE == 0 {
+            debug_assert_eq!(
+                cap,
+                usize::MAX,
+                "zero-sized buffers must report maximum capacity"
+            );
+            debug_assert_eq!(self.start, 0, "zero-sized buffers must keep start at zero");
+        } else if cap == 0 {
             debug_assert_eq!(self.start, 0, "start must be zero when cap is zero");
         } else {
             debug_assert!(self.start < cap, "start must be below capacity");
             let gran = granularity().expect("a live mapping must have a valid granularity");
+            let bytes = cap
+                .checked_mul(Self::SIZE)
+                .expect("capacity bytes must fit in usize");
             debug_assert_eq!(
-                cap % gran,
+                bytes % gran,
                 0,
-                "capacity must be a multiple of the granularity"
+                "mapping bytes must be a multiple of the granularity"
             );
         }
         debug_assert!(self.len <= cap, "len must not exceed capacity");
@@ -706,7 +580,7 @@ impl ByteRingBuf {
         );
     }
 
-    /// Returns the index at which the next written byte is stored.
+    /// Returns the index at which the next written element is stored.
     #[inline]
     fn write_index(&self) -> usize {
         let cap = self.mapping.len();
@@ -714,122 +588,161 @@ impl ByteRingBuf {
         if index >= cap { index - cap } else { index }
     }
 
-    /// Returns the base pointer of the backing mapping.
-    ///
-    /// Callers must keep every offset within `0..2 * cap` and may only
-    /// dereference the pointer when the capacity is non-zero.
-    #[inline]
-    fn base_ptr(&self) -> *mut u8 {
-        self.mapping.as_ptr()
-    }
-
-    /// Returns the physical offset of the readable byte at logical `index`.
-    ///
-    /// Returns `None` when `index` is greater than or equal to `len`.
-    #[inline]
-    fn get_index(&self, index: usize) -> Option<usize> {
-        if index >= self.len {
-            return None;
-        }
-        let offset = self.start + index;
-        // `start < cap` and `index < len <= cap`, so the sum is below `2 * cap`
-        // and needs at most this one wrap.
-        let cap = self.mapping.len();
-        Some(if offset >= cap { offset - cap } else { offset })
-    }
-
     /// Writes `value` at the back of the buffer, assuming it has spare
-    /// capacity, and returns a mutable reference to the stored byte.
+    /// capacity, and returns a mutable reference to the stored element.
     ///
     /// # Panics
     ///
-    /// Panics in debug builds if the buffer is full.
-    fn write_back(&mut self, value: u8) -> &mut u8 {
+    /// Panics in debug builds if the buffer is full, and if a zero-sized buffer
+    /// somehow reaches `len == usize::MAX`.
+    fn write_back(&mut self, value: T) -> &mut T {
         debug_assert!(!self.is_full(), "write_back requires spare capacity");
         let index = self.write_index();
-        self.len += 1;
+        self.len = self.len.checked_add(1).expect("capacity overflow");
         // SAFETY: the caller guaranteed spare capacity before the increment, so
-        // `write_index` is below `cap` and the live mapping covers it. The
-        // mapping is alive because a non-full buffer with spare capacity has a
-        // non-zero capacity. `&mut self` makes this the only live reference.
-        let slot = unsafe { &mut *self.base_ptr().add(index) };
-        *slot = value;
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-        slot
+        // `write_index` is below `cap` and the live mapping covers it. The slot
+        // is spare and uninitialized, so `ptr::write` initializes it without
+        // reading or dropping the old contents. For a zero-sized `T` the
+        // dangling pointer is aligned and `write` performs no memory access.
+        unsafe {
+            self.mapping.as_ptr().add(index).write(value);
+        }
+        // SAFETY: the write above initialized the slot, and `&mut self` makes
+        // this the only live reference to it.
+        unsafe { &mut *self.mapping.as_ptr().add(index) }
     }
 
     /// Writes `value` at the front of the buffer, assuming it has spare
-    /// capacity, and returns a mutable reference to the stored byte.
+    /// capacity, and returns a mutable reference to the stored element.
     ///
     /// # Panics
     ///
-    /// Panics in debug builds if the buffer is full.
-    fn write_front(&mut self, value: u8) -> &mut u8 {
+    /// Panics in debug builds if the buffer is full, and if a zero-sized buffer
+    /// somehow reaches `len == usize::MAX`.
+    fn write_front(&mut self, value: T) -> &mut T {
         debug_assert!(!self.is_full(), "write_front requires spare capacity");
-        self.start = if self.start == 0 {
-            self.mapping.len() - 1
-        } else {
-            self.start - 1
-        };
-        self.len += 1;
+        if Self::SIZE != 0 {
+            let cap = self.mapping.len();
+            self.start = if self.start == 0 {
+                cap - 1
+            } else {
+                self.start - 1
+            };
+        }
+        self.len = self.len.checked_add(1).expect("capacity overflow");
         let index = self.start;
         // SAFETY: the caller guaranteed spare capacity, so the capacity is
         // non-zero, the mapping is live, and `start < cap`. Wrapping `start`
         // back by one either stays below `cap` or lands on `cap - 1`, both
-        // inside the mapping. `&mut self` makes this the only live reference.
-        let slot = unsafe { &mut *self.base_ptr().add(index) };
-        *slot = value;
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-        slot
-    }
-
-    /// Rounds `n` up to a multiple of `granularity`, rejecting capacities
-    /// above the maximum supported value.
-    fn round_up(n: usize, granularity: usize) -> Result<usize, TryReserveError> {
-        debug_assert!(
-            granularity > 0 && granularity.is_power_of_two(),
-            "granularity must be a positive power of two"
-        );
-        let max = (MAX_CAPACITY / granularity) * granularity;
-        if n > max {
-            return Err(TryReserveError::capacity_overflow());
+        // inside the mapping. The slot is spare and uninitialized, so
+        // `ptr::write` initializes it without dropping anything. For a
+        // zero-sized `T` the pointer is dangling but aligned and no memory is
+        // touched.
+        unsafe {
+            self.mapping.as_ptr().add(index).write(value);
         }
-        let rounded = n
-            .checked_add(granularity - 1)
-            .ok_or_else(TryReserveError::capacity_overflow)?;
-        Ok((rounded / granularity) * granularity)
+        // SAFETY: the write above initialized the slot, and `&mut self` makes
+        // this the only live reference to it.
+        unsafe { &mut *self.mapping.as_ptr().add(index) }
     }
 
-    /// Grows the mapping so that it can hold at least `requested` bytes,
-    /// rounded up to the granularity.
+    /// Drops `count` initialized elements starting at physical index
+    /// `physical_start`.
     ///
-    /// The readable bytes are copied once, in logical order, and the new
+    /// The caller must have removed the elements from the logical range first
+    /// (updating `start`/`len`), so a panicking destructor cannot leave the
+    /// buffer observing the same element twice.
+    fn drop_range(&mut self, physical_start: usize, count: usize) {
+        if count == 0 || !needs_drop::<T>() {
+            return;
+        }
+        // SAFETY: `physical_start .. physical_start + count` is a span of at
+        // most one period inside the live `2 * cap * size_of::<T>()` mapping,
+        // and every element in it is initialized. `&mut self` makes `self` the
+        // only owner, so dropping them exactly once is correct. For a
+        // zero-sized `T` the dangling pointer is aligned and the slice never
+        // touches memory.
+        unsafe {
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
+                self.mapping.as_ptr().add(physical_start),
+                count,
+            ));
+        }
+    }
+
+    /// Copies the `len` readable elements to `dst`, which must point to at
+    /// least `len` writable elements in a distinct mapping.
+    fn copy_live_to(&self, dst: *mut T) {
+        if self.len == 0 {
+            return;
+        }
+        // SAFETY: `start < cap` and the mapping is live, so the offset is
+        // inside the first view.
+        let src = unsafe { self.mapping.as_ptr().add(self.start) };
+        // SAFETY: `src` points to `len` initialized elements owned by this
+        // buffer's old mapping and `dst` points to at least `len` elements in
+        // the freshly allocated new mapping. The two mappings are distinct
+        // reservations, so the regions cannot overlap. Ownership moves
+        // bitwise: the old mapping is unmapped without running destructors.
+        unsafe {
+            ptr::copy_nonoverlapping(src, dst, self.len);
+        }
+    }
+
+    /// Implements [`try_reserve`](Self::try_reserve) and
+    /// [`try_reserve_exact`](Self::try_reserve_exact).
+    #[cold]
+    #[inline(never)]
+    fn try_reserve_impl(&mut self, additional: usize, exact: bool) -> Result<(), TryReserveError> {
+        if Self::SIZE == 0 {
+            return Ok(());
+        }
+        let needed = self
+            .len
+            .checked_add(additional)
+            .ok_or_else(TryReserveError::capacity_overflow)?;
+        if needed <= self.mapping.len() {
+            return Ok(());
+        }
+        let target = if exact {
+            needed
+        } else {
+            // Saturating never wraps; a saturated target is rejected by
+            // `checked_capacity` as a capacity overflow.
+            self.mapping.len().saturating_mul(2).max(needed)
+        };
+        self.grow_to(target)
+    }
+
+    /// Grows the mapping so that it can hold at least `requested` elements.
+    ///
+    /// The readable elements are copied once, in logical order, and the new
     /// mapping starts at index zero. On failure the old mapping and its
     /// contents are left untouched.
     #[cold]
     #[inline(never)]
     fn grow_to(&mut self, requested: usize) -> Result<(), TryReserveError> {
-        let gran = granularity()?;
-        let new_cap = Self::round_up(requested, gran)?;
+        let new_cap = Self::checked_capacity(requested)?;
         if new_cap <= self.mapping.len() {
             return Ok(());
         }
         let mapping = Mapping::new(new_cap)?;
-        self.copy_readable_to(mapping.as_ptr());
+        self.copy_live_to(mapping.as_ptr());
         self.mapping = mapping;
         self.start = 0;
         Ok(())
     }
 
-    /// Shrinks the mapping to at least `max(len, min_capacity)`, rounded up to
-    /// the granularity, as part of the best-effort [`shrink_to`] operation.
+    /// Shrinks the mapping to at least `max(len, min_capacity)` as part of the
+    /// best-effort [`shrink_to`](Self::shrink_to) operation.
     ///
     /// On allocation failure the old mapping and its contents are kept.
     #[cold]
     #[inline(never)]
     fn try_shrink_to(&mut self, min_capacity: usize) -> Result<(), TryReserveError> {
+        if Self::SIZE == 0 {
+            return Ok(());
+        }
         let target = if self.len > min_capacity {
             self.len
         } else {
@@ -843,170 +756,97 @@ impl ByteRingBuf {
             self.start = 0;
             return Ok(());
         }
-        let gran = granularity()?;
-        let new_cap = Self::round_up(target, gran)?;
+        let new_cap = Self::checked_capacity(target)?;
         if new_cap >= self.mapping.len() {
             return Ok(());
         }
         let mapping = Mapping::new(new_cap)?;
-        self.copy_readable_to(mapping.as_ptr());
+        self.copy_live_to(mapping.as_ptr());
         self.mapping = mapping;
         self.start = 0;
         Ok(())
     }
 
-    /// Copies the `len` readable bytes to `dst`, which must point to at least
-    /// `len` writable bytes in a distinct allocation.
-    fn copy_readable_to(&self, dst: *mut u8) {
-        if self.len == 0 {
+    /// Returns the greatest common divisor of `a` and `b`.
+    const fn gcd(mut a: usize, mut b: usize) -> usize {
+        while b != 0 {
+            let t = b;
+            b = a % b;
+            a = t;
+        }
+        a
+    }
+
+    /// Returns the least common multiple of `a` and `b`, or `None` on
+    /// overflow. Zero arguments produce zero, matching the arithmetic identity
+    /// used to reject zero-sized inputs before they reach here.
+    const fn lcm(a: usize, b: usize) -> Option<usize> {
+        if a == 0 || b == 0 {
+            return Some(0);
+        }
+        let divisor = Self::gcd(a, b);
+        (a / divisor).checked_mul(b)
+    }
+
+    /// Returns the number of bytes in one mirror period that is a multiple of
+    /// both `granularity` and the element size.
+    const fn stride(granularity: usize) -> Option<usize> {
+        Self::lcm(granularity, Self::SIZE)
+    }
+
+    /// Computes the element capacity that can hold at least `elements` and
+    /// whose byte length is a multiple of both the platform granularity and the
+    /// element size.
+    ///
+    /// Rejects over-aligned element types and capacities above the maximum
+    /// supported byte length.
+    fn checked_capacity(elements: usize) -> Result<usize, TryReserveError> {
+        if elements == 0 {
+            return Ok(0);
+        }
+        debug_assert!(Self::SIZE != 0, "zero-sized types never allocate");
+        let gran = granularity()?;
+        if Self::ALIGN > gran {
+            return Err(TryReserveError::unsupported_element());
+        }
+        let stride = Self::stride(gran).ok_or_else(TryReserveError::capacity_overflow)?;
+        let bytes = elements
+            .checked_mul(Self::SIZE)
+            .ok_or_else(TryReserveError::capacity_overflow)?;
+        let max_bytes = (MAX_BYTES / stride) * stride;
+        if bytes > max_bytes {
+            return Err(TryReserveError::capacity_overflow());
+        }
+        let rounded = bytes
+            .div_ceil(stride)
+            .checked_mul(stride)
+            .ok_or_else(TryReserveError::capacity_overflow)?;
+        if rounded > max_bytes {
+            return Err(TryReserveError::capacity_overflow());
+        }
+        Ok(rounded / Self::SIZE)
+    }
+}
+
+impl<T> Drop for RingBuf<T> {
+    fn drop(&mut self) {
+        if self.len == 0 || !needs_drop::<T>() {
             return;
         }
-        let src = self.as_slice().as_ptr();
-        // SAFETY: `src` points to `len` initialized bytes owned by this
-        // buffer's old mapping and `dst` points to at least `len` bytes in the
-        // freshly allocated new mapping. The two mappings are distinct
-        // allocations, so the regions cannot overlap.
+        let start = self.start;
+        let len = self.len;
+        // SAFETY: the `len` elements starting at `start` are initialized and
+        // lie inside one period of the live mapping (a span crossing `cap` is
+        // covered by the second view). `&mut self` makes this the only owner.
+        // `Mapping` is unmapped afterwards, so every element is dropped exactly
+        // once. For a zero-sized `T` the dangling pointer is aligned and the
+        // slice never touches memory.
         unsafe {
-            core::ptr::copy_nonoverlapping(src, dst, self.len);
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
+                self.mapping.as_ptr().add(start),
+                len,
+            ));
         }
-    }
-
-    /// Implements [`try_reserve`] and [`try_reserve_exact`].
-    #[cold]
-    #[inline(never)]
-    fn try_reserve_impl(&mut self, additional: usize, exact: bool) -> Result<(), TryReserveError> {
-        let needed = self
-            .len
-            .checked_add(additional)
-            .ok_or_else(TryReserveError::capacity_overflow)?;
-        if needed <= self.mapping.len() {
-            return Ok(());
-        }
-        let target = if exact {
-            needed
-        } else {
-            // Saturating never wraps; a saturated target is rejected by
-            // `round_up` as a capacity overflow.
-            self.mapping.len().saturating_mul(2).max(needed)
-        };
-        self.grow_to(target)
-    }
-}
-
-/// Creates an empty buffer with capacity zero and no allocation.
-impl Default for ByteRingBuf {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Formats the readable bytes as a list, like `VecDeque<u8>`.
-impl fmt::Debug for ByteRingBuf {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
-    }
-}
-
-/// Clones the readable bytes into a new buffer.
-///
-/// The new capacity is rounded up from [`len`](ByteRingBuf::len), so it is not
-/// necessarily the source capacity. Like `VecDeque::clone`, this panics if
-/// the allocation for the new mapping fails.
-impl Clone for ByteRingBuf {
-    fn clone(&self) -> Self {
-        let mut out = Self::with_capacity(self.len());
-        out.extend_from_slice(self.as_slice());
-        out
-    }
-}
-
-/// Compares the readable bytes, ignoring capacity.
-impl PartialEq for ByteRingBuf {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Eq for ByteRingBuf {}
-
-/// Dereferences to exactly the readable bytes, so slice indexing and methods
-/// work directly on the buffer.
-impl Deref for ByteRingBuf {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-/// Dereferences mutably to exactly the readable bytes.
-impl DerefMut for ByteRingBuf {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        self.as_mut_slice()
-    }
-}
-
-/// Appends every byte from the iterator to the back of the buffer.
-///
-/// Reserves the iterator's lower size hint before pushing; the buffer may
-/// still grow beyond that while extending. Panics if growing fails.
-impl Extend<u8> for ByteRingBuf {
-    fn extend<I: IntoIterator<Item = u8>>(&mut self, iter: I) {
-        let iter = iter.into_iter();
-        self.reserve(iter.size_hint().0);
-        for value in iter {
-            self.push_back(value);
-        }
-    }
-}
-
-/// Appends a copy of every byte from the iterator to the back of the buffer.
-///
-/// Delegates to [`Extend<u8>`] after copying the bytes.
-impl<'a> Extend<&'a u8> for ByteRingBuf {
-    fn extend<I: IntoIterator<Item = &'a u8>>(&mut self, iter: I) {
-        self.extend(iter.into_iter().copied());
-    }
-}
-
-/// Collects bytes into a buffer, starting empty and extending it in order.
-///
-/// The buffer grows as needed and panics if growing fails.
-impl FromIterator<u8> for ByteRingBuf {
-    fn from_iter<I: IntoIterator<Item = u8>>(iter: I) -> Self {
-        let mut out = Self::new();
-        out.extend(iter);
-        out
-    }
-}
-
-/// Consumes the buffer and yields its readable bytes as owned [`IntoIter`].
-impl IntoIterator for ByteRingBuf {
-    type Item = u8;
-    type IntoIter = IntoIter;
-
-    fn into_iter(self) -> IntoIter {
-        IntoIter::new(self)
-    }
-}
-
-/// Iterates over the readable bytes by shared reference.
-impl<'a> IntoIterator for &'a ByteRingBuf {
-    type Item = &'a u8;
-    type IntoIter = slice::Iter<'a, u8>;
-
-    fn into_iter(self) -> slice::Iter<'a, u8> {
-        self.iter()
-    }
-}
-
-/// Iterates over the readable bytes by mutable reference.
-impl<'a> IntoIterator for &'a mut ByteRingBuf {
-    type Item = &'a mut u8;
-    type IntoIter = slice::IterMut<'a, u8>;
-
-    fn into_iter(self) -> slice::IterMut<'a, u8> {
-        self.iter_mut()
     }
 }
 
@@ -1014,9 +854,27 @@ impl<'a> IntoIterator for &'a mut ByteRingBuf {
 mod tests {
     use super::*;
 
+    /// Writes `len` bytes into the spare capacity and publishes them.
+    fn fill_spare(b: &mut RingBuf<u8>, len: usize, pat: impl Fn(usize) -> u8) {
+        assert!(b.spare_capacity_mut().len() >= len);
+        let old_len = b.len();
+        for (i, slot) in b.spare_capacity_mut().iter_mut().take(len).enumerate() {
+            slot.write(pat(i));
+        }
+        // SAFETY: exactly `len` spare slots were initialized above.
+        unsafe { b.set_len(old_len + len) };
+    }
+
+    /// Discards `n` readable elements through the public pop path.
+    fn pop_front_n(b: &mut RingBuf<u8>, n: usize) {
+        for _ in 0..n {
+            assert!(b.pop_front().is_some());
+        }
+    }
+
     #[test]
     fn new_is_empty_with_no_mapping() {
-        let b = ByteRingBuf::new();
+        let b = RingBuf::<u8>::new();
         assert_eq!((b.len(), b.capacity()), (0, 0));
         assert!(b.is_empty());
         assert!(b.as_slice().is_empty());
@@ -1024,28 +882,30 @@ mod tests {
 
     #[test]
     fn with_capacity_rounds_to_granularity() {
-        let g = ByteRingBuf::capacity_granularity();
-        let b = ByteRingBuf::with_capacity(1);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let b = RingBuf::<u8>::with_capacity(1);
         assert_eq!(b.capacity(), g);
-        assert_eq!(b.capacity() % g, 0);
-        assert_eq!(ByteRingBuf::with_capacity(0).capacity(), 0);
+        assert_eq!(b.capacity() * size_of::<u8>() % g, 0);
+        assert_eq!(RingBuf::<u8>::with_capacity(0).capacity(), 0);
     }
 
     #[test]
     fn try_with_capacity_and_fullness() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::try_with_capacity(g).unwrap();
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::try_with_capacity(g).unwrap();
         assert!(!b.is_full());
-        b.commit(g);
+        // SAFETY: a `u8` is valid for every bit pattern, and the mapping is
+        // zero-filled, so the spare slots already hold initialized values.
+        unsafe { b.set_len(g) };
         assert!(b.is_full());
-        assert!(ByteRingBuf::new().is_full()); // len == cap == 0
-        assert!(ByteRingBuf::try_with_capacity(usize::MAX).is_err());
+        assert!(RingBuf::<u8>::new().is_full()); // len == cap == 0
+        assert!(RingBuf::<u8>::try_with_capacity(usize::MAX).is_err());
     }
 
     #[test]
     fn reserve_exact_and_shrink_to_fit() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::new();
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::new();
         b.reserve_exact(g);
         assert!(b.capacity() >= g);
         b.try_reserve_exact(g).unwrap();
@@ -1055,36 +915,24 @@ mod tests {
     }
 
     #[test]
-    fn is_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<ByteRingBuf>();
-    }
-
-    #[test]
-    fn writable_commit_consume_roundtrip() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
+    fn spare_capacity_roundtrip() {
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
         let pat = |i: usize| (i % 251) as u8;
-        for (i, slot) in b.writable().iter_mut().enumerate() {
-            *slot = pat(i);
-        }
-        b.commit(g);
+        fill_spare(&mut b, g, pat);
         assert_eq!(b.len(), g);
         assert!(b.as_slice().iter().copied().eq((0..g).map(pat)));
-        b.consume(g / 2);
+        pop_front_n(&mut b, g / 2);
         assert_eq!(b.len(), g - g / 2);
         assert_eq!(b.as_slice()[0], pat(g / 2));
     }
 
     #[test]
     fn as_mut_slice_edits_readable_bytes() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
-        for (i, slot) in b.writable().iter_mut().enumerate() {
-            *slot = (i % 251) as u8;
-        }
-        b.commit(g);
-        b.consume(g / 4);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
+        fill_spare(&mut b, g, |i| (i % 251) as u8);
+        pop_front_n(&mut b, g / 4);
         b.as_mut_slice()[0] = 0xAA;
         assert_eq!(b.as_slice()[0], 0xAA);
         assert_eq!(b.len(), g - g / 4);
@@ -1092,50 +940,37 @@ mod tests {
 
     #[test]
     fn wrap_boundary_states() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
         let pat = |i: usize| (i % 251) as u8;
-        for (i, slot) in b.writable().iter_mut().enumerate() {
-            *slot = pat(i);
-        }
-        b.commit(g);
-        b.consume(g / 2);
-        b.commit(g / 4); // len = 3g/4, start = g/2, start + len = 5g/4 > g
+        fill_spare(&mut b, g, pat);
+        pop_front_n(&mut b, g / 2);
+        fill_spare(&mut b, g / 4, pat); // len = 3g/4, start = g/2
         assert_eq!(b.len(), 3 * g / 4);
         let s = b.as_slice();
         assert_eq!(s.len(), 3 * g / 4);
         assert_eq!(s[0], pat(g / 2));
         assert_eq!(s[g / 2 - 1], pat(g - 1));
-        assert_eq!(b.writable().len(), g / 4);
+        assert_eq!(b.spare_capacity_mut().len(), g / 4);
     }
 
     #[test]
-    fn commit_past_spare_capacity_panics() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.commit(g + 1)));
-        assert!(got.is_err());
-    }
-
-    #[test]
-    fn consume_past_len_panics() {
-        let b = ByteRingBuf::new();
+    fn set_len_past_capacity_panics() {
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut b = b;
-            b.consume(1);
+            // SAFETY: the call is expected to panic before any length changes.
+            unsafe { b.set_len(g + 1) };
         }));
         assert!(got.is_err());
     }
 
     #[test]
     fn reserve_preserves_contents_and_resets_start() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
-        for (i, slot) in b.writable().iter_mut().enumerate() {
-            *slot = (i % 251) as u8;
-        }
-        b.commit(g);
-        b.consume(g / 3);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
+        fill_spare(&mut b, g, |i| (i % 251) as u8);
+        pop_front_n(&mut b, g / 3);
         let before: std::vec::Vec<u8> = b.as_slice().to_vec();
         b.reserve(g);
         assert!(b.capacity() >= g + b.len());
@@ -1144,17 +979,11 @@ mod tests {
 
     #[test]
     fn growth_copies_wrapped_readable_span() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
-        for (i, slot) in b.writable().iter_mut().enumerate() {
-            *slot = (i % 251) as u8;
-        }
-        b.commit(g);
-        b.consume(g / 2);
-        for (i, slot) in b.writable().iter_mut().enumerate() {
-            *slot = (i % 241) as u8;
-        }
-        b.commit(g / 2); // full with start = g/2: the readable span wraps
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
+        fill_spare(&mut b, g, |i| (i % 251) as u8);
+        pop_front_n(&mut b, g / 2);
+        fill_spare(&mut b, g / 2, |i| (i % 241) as u8);
         let before: std::vec::Vec<u8> = b.as_slice().to_vec();
         b.reserve_exact(g);
         assert!(b.capacity() >= 2 * g);
@@ -1163,26 +992,23 @@ mod tests {
 
     #[test]
     fn try_reserve_overflow_is_an_error() {
-        let mut b = ByteRingBuf::new();
+        let mut b = RingBuf::<u8>::new();
         let err = b.try_reserve(usize::MAX).unwrap_err();
         assert_eq!(std::format!("{err}"), "capacity overflow");
     }
 
     #[test]
     fn reserve_overflow_panics() {
-        let mut b = ByteRingBuf::new();
+        let mut b = RingBuf::<u8>::new();
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.reserve(usize::MAX)));
         assert!(got.is_err());
     }
 
     #[test]
     fn shrink_to_keeps_contents_and_lower_bound() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(4 * g);
-        for (i, slot) in b.writable().iter_mut().take(g).enumerate() {
-            *slot = (i % 251) as u8;
-        }
-        b.commit(g);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(4 * g);
+        fill_spare(&mut b, g, |i| (i % 251) as u8);
         let before: std::vec::Vec<u8> = b.as_slice().to_vec();
         b.shrink_to(2 * g);
         assert!(b.capacity() >= 2 * g && b.capacity() < 4 * g);
@@ -1194,15 +1020,12 @@ mod tests {
 
     #[test]
     fn shrink_to_preserves_wrapped_contents() {
-        let g = ByteRingBuf::capacity_granularity();
+        let g = RingBuf::<u8>::capacity_granularity();
         let cap = 4 * g;
         let pat = |i: usize| (i % 251) as u8;
-        let mut b = ByteRingBuf::with_capacity(cap);
-        for (i, slot) in b.writable().iter_mut().enumerate() {
-            *slot = pat(i);
-        }
-        b.commit(cap);
-        b.consume(3 * g);
+        let mut b = RingBuf::<u8>::with_capacity(cap);
+        fill_spare(&mut b, cap, pat);
+        pop_front_n(&mut b, 3 * g);
         b.extend_from_slice(&[7, 8]);
         assert!(b.start + b.len > b.capacity(), "readable span must wrap");
         let before: std::vec::Vec<u8> = b.as_slice().to_vec();
@@ -1217,14 +1040,14 @@ mod tests {
 
     #[test]
     fn zero_capacity_is_valid() {
-        let mut b = ByteRingBuf::new();
+        let mut b = RingBuf::<u8>::new();
         // A zero-capacity buffer has no mapping, so the debug pid check has
         // nothing to assert; every data method must still work.
         assert!(b.as_slice().is_empty());
         assert!(b.as_mut_slice().is_empty());
-        assert!(b.writable().is_empty());
-        b.commit(0);
-        b.consume(0);
+        assert!(b.spare_capacity_mut().is_empty());
+        // SAFETY: zero is at most the capacity and publishes no elements.
+        unsafe { b.set_len(0) };
         b.reserve(0);
         assert_eq!(b.capacity(), 0);
         assert!(b.is_full());
@@ -1232,7 +1055,7 @@ mod tests {
 
     #[test]
     fn push_back_pop_front_roundtrip() {
-        let mut b = ByteRingBuf::new();
+        let mut b = RingBuf::<u8>::new();
         for x in 0..=255u8 {
             b.push_back(x);
         }
@@ -1244,7 +1067,7 @@ mod tests {
 
     #[test]
     fn push_front_pop_back_roundtrip() {
-        let mut b = ByteRingBuf::new();
+        let mut b = RingBuf::<u8>::new();
         for x in 0..=255u8 {
             b.push_front(x);
         }
@@ -1256,8 +1079,8 @@ mod tests {
 
     #[test]
     fn queue_wraps() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
@@ -1269,13 +1092,13 @@ mod tests {
         }
         assert_eq!(b.len(), g);
         let expected = ((g / 2) % 251) as u8;
-        assert_eq!(b.front(), Some(&expected));
+        assert_eq!(b.as_slice()[0], expected);
     }
 
     #[test]
     fn push_grows_and_preserves_order() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
         for i in 0..=g {
             b.push_back((i % 251) as u8);
         }
@@ -1285,52 +1108,8 @@ mod tests {
     }
 
     #[test]
-    fn within_capacity_never_grows() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
-        for i in 0..g {
-            b.push_back((i % 251) as u8);
-        }
-        let cap = b.capacity();
-        assert_eq!(b.try_push_back_within_capacity(7), Err(7));
-        assert_eq!(b.capacity(), cap);
-        assert_eq!(b.len(), g);
-        assert_eq!(b.try_push_front_within_capacity(8), Err(8));
-        assert_eq!(b.capacity(), cap);
-    }
-
-    #[test]
-    fn try_push_grows_when_needed() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
-        for i in 0..g {
-            b.push_back((i % 251) as u8);
-        }
-        let old = b.capacity();
-        let r = b.try_push_back(42).unwrap();
-        assert_eq!(*r, 42);
-        assert!(b.capacity() >= old);
-        assert_eq!(b.back(), Some(&42));
-    }
-
-    #[test]
-    fn front_back_get_and_mut() {
-        let mut b = ByteRingBuf::new();
-        b.extend_from_slice(&[1, 2, 3]);
-        assert_eq!(b.front(), Some(&1));
-        assert_eq!(b.back(), Some(&3));
-        assert_eq!(b.get(1), Some(&2));
-        assert_eq!(b.get(3), None);
-        *b.front_mut().unwrap() = 9;
-        *b.get_mut(1).unwrap() = 8;
-        assert_eq!(b.as_slice(), &[9, 8, 3]);
-        assert_eq!(b.pop_back(), Some(3));
-        assert_eq!(b.pop_front(), Some(9));
-    }
-
-    #[test]
     fn truncate_and_clear() {
-        let mut b = ByteRingBuf::new();
+        let mut b = RingBuf::<u8>::new();
         b.extend_from_slice(&[1, 2, 3, 4]);
         b.truncate(2);
         assert_eq!(b.as_slice(), &[1, 2]);
@@ -1346,8 +1125,8 @@ mod tests {
 
     #[test]
     fn extend_from_slice_handles_growth() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
         let src: std::vec::Vec<u8> = (0..g + 17).map(|i| (i % 251) as u8).collect();
         b.extend_from_slice(&src);
         assert!(b.capacity() >= src.len());
@@ -1355,77 +1134,13 @@ mod tests {
     }
 
     #[test]
-    fn push_mut_variants_return_and_write_slots() {
-        let mut b = ByteRingBuf::new();
-        *b.push_back_mut(1) = 11;
-        *b.push_front_mut(2) = 22;
-        assert_eq!(b.as_slice(), &[22, 11]);
-        assert_eq!(*b.back_mut().unwrap(), 11);
-        *b.back_mut().unwrap() = 12;
-        assert_eq!(b.as_slice(), &[22, 12]);
-    }
-
-    #[test]
-    fn try_push_front_and_within_capacity_success() {
-        let mut b = ByteRingBuf::new();
-        assert_eq!(b.try_push_front_within_capacity(1), Err(1));
-        assert_eq!(b.capacity(), 0);
-        *b.try_push_front(2).unwrap() = 20;
-        *b.try_push_back(3).unwrap() = 30;
-        assert_eq!(b.as_slice(), &[20, 30]);
-        let cap = b.capacity();
-        *b.try_push_back_within_capacity(4).unwrap() = 40;
-        *b.try_push_front_within_capacity(5).unwrap() = 50;
-        assert_eq!(b.capacity(), cap); // within-capacity successes do not grow
-        assert_eq!(b.as_slice(), &[50, 20, 30, 40]);
-    }
-
-    #[test]
-    fn empty_ends_return_none() {
-        let mut b = ByteRingBuf::new();
-        assert_eq!(b.front(), None);
-        assert_eq!(b.back(), None);
-        assert_eq!(b.get(0), None);
-        assert!(b.front_mut().is_none());
-        assert!(b.back_mut().is_none());
-        assert!(b.get_mut(0).is_none());
-        assert_eq!(b.pop_front(), None);
-        assert_eq!(b.pop_back(), None);
-        b.extend_from_slice(&[]);
-        assert_eq!(b.capacity(), 0);
-    }
-
-    #[test]
-    fn get_and_back_after_wrap() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
-        for i in 0..g {
-            b.push_back((i % 251) as u8);
-        }
-        for _ in 0..g / 2 {
-            b.pop_front();
-        }
-        for i in 0..g / 2 {
-            b.push_back((i % 241) as u8);
-        }
-        assert_eq!(b.len(), g);
-        assert_eq!(b.get(0), b.front());
-        assert_eq!(b.get(g - 1), b.back());
-        assert_eq!(b.get(g), None);
-        assert_eq!(b.front(), Some(&(((g / 2) % 251) as u8)));
-        assert_eq!(b.back(), Some(&(((g / 2 - 1) % 241) as u8)));
-    }
-
-    #[test]
     fn pop_front_wraps_start_with_bytes_remaining() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
-        for _ in 0..g - 1 {
-            b.pop_front();
-        }
+        pop_front_n(&mut b, g - 1);
         // start == g - 1, len == 1; the back push wraps write_index to 0.
         b.push_back(9);
         let front = ((g - 1) % 251) as u8;
@@ -1437,14 +1152,12 @@ mod tests {
 
     #[test]
     fn pop_back_after_wrap_preserves_order() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
         for i in 0..g {
             b.push_back((i % 251) as u8);
         }
-        for _ in 0..g / 2 {
-            b.pop_front();
-        }
+        pop_front_n(&mut b, g / 2);
         for i in 0..g / 2 {
             b.push_back((i % 241) as u8);
         }
@@ -1461,10 +1174,10 @@ mod tests {
 
     #[test]
     fn truncate_and_clear_keep_capacity_and_reset_start() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
+        let g = RingBuf::<u8>::capacity_granularity();
+        let mut b = RingBuf::<u8>::with_capacity(g);
         b.extend_from_slice(&[1, 2, 3, 4]);
-        b.consume(1);
+        pop_front_n(&mut b, 1);
         assert_eq!(b.as_slice(), &[2, 3, 4]);
         let cap = b.capacity();
         b.truncate(2);
@@ -1482,19 +1195,8 @@ mod tests {
     }
 
     #[test]
-    fn iter_and_iter_mut() {
-        let mut b = ByteRingBuf::new();
-        b.extend_from_slice(&[1, 2, 3]);
-        assert!(b.iter().copied().eq([1, 2, 3]));
-        for x in b.iter_mut() {
-            *x += 10;
-        }
-        assert_eq!(b.as_slice(), &[11, 12, 13]);
-    }
-
-    #[test]
     fn into_iter_owned_and_double_ended() {
-        let mut b = ByteRingBuf::new();
+        let mut b = RingBuf::<u8>::new();
         b.extend_from_slice(&[1, 2, 3, 4]);
         let mut it = b.into_iter();
         assert_eq!(it.next(), Some(1));
@@ -1503,192 +1205,10 @@ mod tests {
         assert_eq!(it.collect::<std::vec::Vec<_>>(), [2, 3]);
     }
 
-    #[test]
-    fn extend_and_from_iter() {
-        let mut b = ByteRingBuf::new();
-        b.extend([1, 2]);
-        b.extend([&3, &4]);
-        let c: ByteRingBuf = [5u8, 6].into_iter().collect();
-        assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
-        assert_eq!(c.as_slice(), &[5, 6]);
-    }
-
-    #[test]
-    fn clone_and_eq() {
-        let mut b = ByteRingBuf::new();
-        b.extend_from_slice(&[1, 2, 3]);
-        let c = b.clone();
-        assert_eq!(b, c);
-        assert_eq!(c.as_slice(), &[1, 2, 3]);
-    }
-
-    #[test]
-    fn debug_is_a_list() {
-        let mut b = ByteRingBuf::new();
-        b.extend_from_slice(&[1, 2]);
-        assert_eq!(std::format!("{b:?}"), "[1, 2]");
-    }
-
-    #[test]
-    fn into_iterator_by_ref() {
-        let mut b = ByteRingBuf::new();
-        b.extend_from_slice(&[1, 2, 3]);
-        assert_eq!(
-            (&b).into_iter().copied().collect::<std::vec::Vec<_>>(),
-            [1, 2, 3]
-        );
-        for x in &mut b {
-            *x += 1;
-        }
-        assert_eq!(b.as_slice(), &[2, 3, 4]);
-    }
-
-    #[test]
-    fn default_is_empty() {
-        assert!(ByteRingBuf::default().is_empty());
-    }
-
-    #[test]
-    fn deref_and_index() {
-        let mut b = ByteRingBuf::new();
-        b.extend_from_slice(&[10, 20, 30]);
-        assert_eq!(b[1], 20);
-        assert_eq!(&b[..2], &[10, 20]);
-        assert_eq!(b.len(), 3); // inherent method wins over slice's
-    }
-
-    #[test]
-    fn deref_mut_mutates_readable_bytes() {
-        let mut b = ByteRingBuf::new();
-        b.extend_from_slice(&[1, 2, 3]);
-        b[1] = 20;
-        let slice: &mut [u8] = &mut b;
-        slice[0] = 10;
-        slice[2] = 30;
-        assert_eq!(b.as_slice(), &[10, 20, 30]);
-    }
-
-    #[test]
-    fn iter_on_empty_buffer_is_empty() {
-        let b = ByteRingBuf::new();
-        assert_eq!(b.iter().next(), None);
-        assert_eq!(b.iter().len(), 0);
-        let mut b = ByteRingBuf::new();
-        assert!(b.iter_mut().next().is_none());
-    }
-
-    #[test]
-    fn iter_mut_over_wrapped_span() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
-        for i in 0..g {
-            b.push_back((i % 251) as u8);
-        }
-        for _ in 0..g / 2 {
-            b.pop_front();
-        }
-        b.extend_from_slice(&[1, 2]);
-        assert!(b.start + b.len > b.capacity()); // readable span wraps
-        let before: std::vec::Vec<u8> = b.as_slice().to_vec();
-        for x in b.iter_mut() {
-            *x = x.wrapping_add(1);
-        }
-        let expected: std::vec::Vec<u8> = before.iter().map(|x| x.wrapping_add(1)).collect();
-        assert_eq!(b.as_slice(), &expected[..]);
-    }
-
-    #[test]
-    fn deref_exposes_readable_bytes_across_wrap() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
-        for i in 0..g {
-            b.push_back((i % 251) as u8);
-        }
-        for _ in 0..g / 2 {
-            b.pop_front();
-        }
-        b.extend_from_slice(&[9, 8]);
-        let expected: std::vec::Vec<u8> =
-            (g / 2..g).map(|i| (i % 251) as u8).chain([9, 8]).collect();
-        assert_eq!(&b[..], &expected[..]);
-        assert_eq!(b[g / 2], 9);
-        assert_eq!(&b[..3], &expected[..3]);
-        assert!(b.starts_with(&expected[..2])); // slice method through `Deref`
-        assert_eq!(b.len(), expected.len());
-    }
-
-    #[test]
-    fn clone_copies_contents_and_rounds_capacity() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(4 * g);
-        b.extend_from_slice(&[1, 2, 3]);
-        let c = b.clone();
-        assert_eq!(c.as_slice(), &[1, 2, 3]);
-        assert_eq!(b, c);
-        assert!(c.capacity() >= c.len());
-        assert!(c.capacity() < b.capacity());
-    }
-
-    #[test]
-    fn clone_and_default_of_empty_are_zero_capacity() {
-        let b = ByteRingBuf::new();
-        let c = b.clone();
-        assert!(c.is_empty());
-        assert_eq!(c.capacity(), 0);
-        let d = ByteRingBuf::default();
-        assert!(d.is_empty());
-        assert_eq!(d.capacity(), 0);
-    }
-
-    #[test]
-    fn eq_compares_only_contents() {
-        let g = ByteRingBuf::capacity_granularity();
-        let mut a = ByteRingBuf::with_capacity(4 * g);
-        let mut b = ByteRingBuf::new();
-        a.extend_from_slice(&[1, 2, 3]);
-        b.extend_from_slice(&[1, 2, 3]);
-        assert_eq!(a, b);
-        assert_ne!(a.capacity(), b.capacity());
-        b.push_back(4);
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn debug_of_empty_and_wrapped() {
-        assert_eq!(std::format!("{:?}", ByteRingBuf::new()), "[]");
-        let g = ByteRingBuf::capacity_granularity();
-        let mut b = ByteRingBuf::with_capacity(g);
-        for i in 0..g {
-            b.push_back((i % 251) as u8);
-        }
-        for _ in 0..g / 2 {
-            b.pop_front();
-        }
-        b.extend_from_slice(&[7]);
-        let expected: std::vec::Vec<u8> = (g / 2..g).map(|i| (i % 251) as u8).chain([7]).collect();
-        assert_eq!(std::format!("{b:?}"), std::format!("{expected:?}"));
-    }
-
-    #[test]
-    fn extend_reserves_lower_size_hint() {
-        let mut b = ByteRingBuf::new();
-        let items: std::vec::Vec<u8> = (0..17).map(|i| i as u8).collect();
-        b.extend(items.iter().copied());
-        assert!(b.capacity() >= items.len());
-        assert_eq!(b.as_slice(), &items[..]);
-    }
-
-    #[test]
-    fn from_iter_empty_is_empty_and_unallocated() {
-        let b: ByteRingBuf = core::iter::empty::<u8>().collect();
-        assert!(b.is_empty());
-        assert_eq!(b.capacity(), 0);
-    }
-
     #[cfg(debug_assertions)]
     #[test]
     fn debug_pid_misuse_panics() {
-        let mut b = ByteRingBuf::with_capacity(ByteRingBuf::capacity_granularity());
+        let mut b = RingBuf::<u8>::with_capacity(RingBuf::<u8>::capacity_granularity());
         b.mapping.poison_pid_for_test();
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.as_slice()));
         assert!(got.is_err());

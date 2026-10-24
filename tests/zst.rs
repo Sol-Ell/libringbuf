@@ -1,0 +1,54 @@
+//! Zero-sized element semantics.
+
+use core::cell::Cell;
+
+use libringbuf::RingBuf;
+
+thread_local! {
+    static DROPS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Zst;
+
+impl Drop for Zst {
+    fn drop(&mut self) {
+        DROPS.with(|d| d.set(d.get() + 1));
+    }
+}
+
+fn drops() -> usize {
+    DROPS.with(Cell::get)
+}
+
+#[test]
+fn zst_capacity_is_max_and_never_allocates() {
+    let b = RingBuf::<Zst>::with_capacity(1_000_000);
+    assert_eq!(b.capacity(), usize::MAX);
+    assert_eq!(b.len(), 0);
+    assert!(b.as_slice().is_empty());
+}
+
+#[test]
+fn zst_push_pop_truncate_and_drop_counts() {
+    assert_eq!(drops(), 0);
+    let mut b = RingBuf::<Zst>::new();
+    b.push_back(Zst);
+    b.push_front(Zst);
+    assert_eq!(b.len(), 2);
+    drop(b.pop_front());
+    assert_eq!(drops(), 1);
+    b.truncate(0);
+    assert_eq!(drops(), 2);
+    assert_eq!(b.len(), 0);
+}
+
+#[test]
+fn zst_set_len_growth_on_an_inhabited_type() {
+    let mut b = RingBuf::<Zst>::new();
+    unsafe { b.set_len(3) };
+    assert_eq!(b.len(), 3);
+    drop(b.pop_front());
+    assert_eq!(drops(), 1);
+    drop(b);
+    assert_eq!(drops(), 3);
+}

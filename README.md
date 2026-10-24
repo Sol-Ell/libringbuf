@@ -36,28 +36,28 @@ free      = bytes [start + len, start + cap)  (mod cap; one virtual span)
 They partition the `cap` physical byte positions, so the two slices never alias
 each other even though both lie inside the same `2 * cap` virtual reservation.
 
-## Fill, commit, and consume
+## Fill and consume
 
 ```rust
-use libringbuf::ByteRingBuf;
-use std::io::Read;
+use libringbuf::RingBuf;
 
-let mut buf = ByteRingBuf::with_capacity(8192);
-let mut src = std::io::Cursor::new(b"GET / HTTP/1.1\r\n\r\n");
-while !buf.is_full() {
-    let n = src.read(buf.writable()).unwrap();
-    if n == 0 { break; }
-    buf.commit(n);
+let mut buf = RingBuf::<u8>::with_capacity(8192);
+let message = b"GET / HTTP/1.1\r\n\r\n";
+for (slot, &byte) in buf.spare_capacity_mut().iter_mut().zip(message) {
+    slot.write(byte);
 }
+// SAFETY: the loop above initialized `message.len()` spare slots.
+unsafe { buf.set_len(message.len()) };
 assert!(buf.as_slice().starts_with(b"GET "));
-buf.consume(4);
+for _ in 0..4 {
+    assert!(buf.pop_front().is_some());
+}
 assert!(buf.as_slice().starts_with(b"/ HTTP"));
 ```
 
-`writable()` exposes every spare byte in one span, so one `read` fills as much
-as possible. `commit` publishes what was written. `as_slice()` still returns one
-span after the data wraps, and `consume` discards a prefix without moving the
-rest.
+`spare_capacity_mut()` exposes every spare slot in one span, and `set_len`
+publishes the initialized prefix. `as_slice()` still returns one span after the
+data wraps, and `pop_front` discards a prefix without moving the rest.
 
 ## The read loop this exists for
 

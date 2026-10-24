@@ -9,9 +9,10 @@ extern crate std;
 mod buf;
 mod error;
 mod into_iter;
+mod mapping;
 mod os;
 mod ring_buf;
 
 pub use error::TryReserveError;
 pub use into_iter::IntoIter;
-pub use ring_buf::ByteRingBuf;
+pub use ring_buf::RingBuf;

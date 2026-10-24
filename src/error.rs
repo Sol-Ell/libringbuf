@@ -11,6 +11,7 @@ pub(crate) enum TryReserveErrorKind {
     CapacityOverflow,
     Allocation(AllocError),
     Unsupported,
+    UnsupportedElement,
 }
 
 #[allow(dead_code)] // `Unsupported` is constructed only on Windows; Linux still matches it.
@@ -50,6 +51,12 @@ impl TryReserveError {
             kind: TryReserveErrorKind::Unsupported,
         }
     }
+
+    pub(crate) const fn unsupported_element() -> Self {
+        Self {
+            kind: TryReserveErrorKind::UnsupportedElement,
+        }
+    }
 }
 
 impl From<AllocError> for TryReserveError {
@@ -71,6 +78,9 @@ impl fmt::Display for TryReserveError {
             TryReserveErrorKind::Allocation(AllocError::Unsupported)
             | TryReserveErrorKind::Unsupported => {
                 f.write_str("mirrored memory is not supported on this platform")
+            }
+            TryReserveErrorKind::UnsupportedElement => {
+                f.write_str("element alignment exceeds the platform's mapping granularity")
             }
         }
     }
@@ -109,6 +119,15 @@ mod tests {
         assert_eq!(
             std::format!("{e}"),
             "mirrored memory is not supported on this platform"
+        );
+    }
+
+    #[test]
+    fn display_unsupported_element() {
+        let e = TryReserveError::unsupported_element();
+        assert_eq!(
+            std::format!("{e}"),
+            "element alignment exceeds the platform's mapping granularity"
         );
     }
 
