@@ -185,7 +185,7 @@ impl<T> RingBuf<T> {
     ///
     /// The length is `capacity() - len()`, and the slice is empty when the
     /// buffer [`is_full`](Self::is_full). A caller may initialize any prefix
-    /// with [`MaybeUninit::write`] and then publish it with [`set_len`]
+    /// with [`MaybeUninit::write`] and then publish it with `set_len`
     /// (`Self::set_len`). Slots that are written but not published remain
     /// unpublished spare capacity, and overwriting them later is fine.
     #[inline]
@@ -218,7 +218,7 @@ impl<T> RingBuf<T> {
     /// is then the same value.
     ///
     /// Shrinking does **not** drop the abandoned elements; they leak, exactly
-    /// as they do with [`Vec::set_len`]. [`truncate`](Self::truncate),
+    /// as they do with `Vec::set_len`. [`truncate`](Self::truncate),
     /// [`clear`](Self::clear), and the dropping operations are the safe forms.
     ///
     /// # Safety

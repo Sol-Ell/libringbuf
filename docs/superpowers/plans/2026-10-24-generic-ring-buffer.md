@@ -1672,10 +1672,12 @@ git commit -m "feat: add optional serde support"
 
 **Files:**
 - Modify: `benches/ring_buf.rs`
+- Modify: `src/ring_buf.rs` (performance fix found by this task; see Step 1)
+- Modify: `tests/drop.rs` / `tests/surface.rs` only if a focused regression test is needed
 
 **Interfaces:**
 - Consumes: Tasks 1–8.
-- Produces: generic benchmarks and a recorded comparison against `pre-generic`.
+- Produces: generic benchmarks, an optimized `extend_from_slice`, and a recorded comparison against `pre-generic`.
 
 - [ ] **Step 1: Update the benchmark suite**
 
@@ -1683,6 +1685,7 @@ git commit -m "feat: add optional serde support"
 - Keep the existing byte groups (`fill_drain`, `wrapped_scan`, `push_pop`, `growth`) and the `VecDeque`/`BytesMut` comparisons.
 - Add a `generic_struct` group using a `#[repr(C)] struct Item([u8; 24]);` (or similar) with `push_back`/`pop_front` and `as_slice` checksum, compared against `VecDeque<Item>`.
 - Ensure the bench compiles only with `--features bytes` via `required-features`.
+- If the u8 append (`wrapped_scan_comparison/ring_buf`) regresses by more than 5%, optimize `extend_from_slice` in `src/ring_buf.rs`: reserve once, write clones into the pre-reserved spare region through a raw pointer, and increment `len` only after each successful clone so a panicking clone leaves the written prefix live. Do not hold a `spare_capacity_mut` borrow while mutating `len`; keep ZST and non-Copy behavior sound. Re-benchmark before committing. Do not change the public `T: Clone` bound without a controller ruling.
 
 - [ ] **Step 2: Run the comparison**
 
@@ -1718,6 +1721,8 @@ git commit -m "perf: add generic benchmarks and verify u8 parity"
 - Rewrite: `README.md`
 - Modify: `docs/superpowers/specs/2026-10-23-mirrored-ring-buffer-design.md` (superseded banner)
 - Modify: `.github/workflows/ci.yml`
+- Modify: `Cargo.toml`, `src/ring_buf.rs` (docs.rs metadata and the pre-existing
+  broken `set_len`/`Vec::set_len` intra-doc links, so `-D warnings` docs pass)
 
 **Interfaces:**
 - Consumes: all public API.
@@ -1750,6 +1755,7 @@ In `.github/workflows/ci.yml`:
 - Run `cargo fmt --all -- --check`.
 - Run `cargo clippy --locked --all-targets --all-features -- -D warnings`.
 - Run tests for `--no-default-features`, `--features bytes`, `--features serde`, and `--all-features` (separate steps so failures are attributable).
+- Add `cargo check --locked --no-default-features --features serde` for the no-`alloc`/no-`std` serde proof (do not use `cargo test` for that proof; the `serde_json` dev-dependency unifies `std`).
 - Keep `cargo test --doc` for default and `--all-features`.
 - Keep the MSRV job, adding at least `cargo test --locked --lib --no-default-features` and a `--features bytes,serde` library check if `serde_json` supports 1.85.
 - Keep the Docker/valgrind, cross-target, and docs jobs; update any bench command to include `--features bytes`.
@@ -1758,13 +1764,14 @@ In `.github/workflows/ci.yml`:
 - [ ] **Step 4: Verify docs and doctests**
 
 ```bash
-cargo test --locked --doc
-cargo test --locked --doc --all-features
-cargo doc --locked --no-deps
-cargo doc --locked --no-deps --all-features
+RUSTDOCFLAGS="-D warnings" cargo test --locked --doc
+RUSTDOCFLAGS="-D warnings" cargo test --locked --doc --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 ```
 
-Expected: all pass with `RUSTDOCFLAGS="-D warnings"`.
+Expected: all pass. Fix the pre-existing broken `set_len`/`Vec::set_len` intra-doc
+links in `src/ring_buf.rs` (use plain code text where no resolvable link exists).
 
 - [ ] **Step 5: Commit**
 

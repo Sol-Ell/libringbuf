@@ -42,15 +42,33 @@ jobs:
       # --all-targets compiles the criterion bench (checking it stays warning
       # free) but does not run it.
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      # Benches are never executed as tests: --lib --bins --tests --examples
-      # omits the [[bench]] target.
-      - name: Run tests
-        run: cargo test --locked --lib --bins --tests --examples
-      - name: Run doctests
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # Feature matrix: separate steps so a failure names the configuration.
+      - name: Test (no default features)
+        run: cargo test --locked --no-default-features
+      - name: Test (bytes)
+        run: cargo test --locked --features bytes
+      - name: Test (serde)
+        run: cargo test --locked --features serde
+      - name: Test (all features)
+        run: cargo test --locked --all-features
+      # The README is the crate-level docs, so its examples are doctests.
+      - name: Doctests (default features)
         run: cargo test --locked --doc
-      - name: Build docs
+      - name: Doctests (all features)
+        run: cargo test --locked --doc --all-features
+      # A `cargo check` (not `cargo test`) proves the serde impl has no
+      # alloc/std dependency; the serde_json dev-dependency unifies std under
+      # `cargo test`.
+      - name: Check serde without alloc or std
+        run: cargo check --locked --no-default-features --features serde
+      - name: Build docs (default features)
         run: cargo doc --locked --no-deps
+      - name: Build docs (all features)
+        run: cargo doc --locked --no-deps --all-features
+      # The bench target requires `bytes`, so it is compiled explicitly.
+      - name: Build benchmarks
+        run: cargo bench --locked --no-run --features bytes
 
   msrv:
     name: msrv (Rust 1.85)
@@ -66,6 +84,12 @@ jobs:
       # `cargo build --lib` with a comment naming the excluded dependency.
       - name: Test library on MSRV
         run: cargo test --locked --lib
+      - name: Test library without default features on MSRV
+        run: cargo test --locked --lib --no-default-features
+      # `cargo check --lib` does not build dev-dependencies, so serde_json does
+      # not constrain this feature check.
+      - name: Check optional features on MSRV
+        run: cargo check --locked --lib --no-default-features --features bytes,serde
 
   docker:
     name: docker (debian, alpine, valgrind)

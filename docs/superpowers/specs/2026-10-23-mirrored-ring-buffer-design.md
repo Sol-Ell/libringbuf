@@ -1,6 +1,14 @@
 # `libringbuf` — mirrored (magic) ring buffer for zero-copy byte I/O
 
-**Status:** proposed
+> **Superseded, 2026-10-24.** This document describes the original byte-only
+> `ByteRingBuf` design. It is superseded by
+> [`2026-10-24-generic-ring-buffer-design.md`](2026-10-24-generic-ring-buffer-design.md),
+> which replaces `ByteRingBuf` with the generic `RingBuf<T>`, adds the full
+> `Vec`/`VecDeque` manipulation surface, `Drain`, `retain`, `map`, and optional
+> `bytes`/`serde` support. This document is kept for historical context; where
+> the two disagree, the 2026-10-24 design is authoritative.
+
+**Status:** superseded (see banner)
 **Date:** 2026-10-23
 **Crate:** `libringbuf` (`ByteRingBuf`)
 
@@ -70,7 +78,9 @@ bare metal, wasm, or targets without virtual memory.
 
 ### Non-goals
 
-- Generic element types (`ByteRingBuf<T>`); this is bytes only.
+- Generic element types (`ByteRingBuf<T>`); this is bytes only. **Superseded by
+  the 2026-10-24 design: the crate is now generic over `T` (`RingBuf<T>`), with
+  support for `Drop` types and zero-sized types.**
 - Bare metal, wasm, or targets without a usable virtual-memory primitive.
 - Multi-producer / multi-consumer queues, or a split producer/consumer handle
   pair (e.g. `rtrb`-style). One owner.
@@ -241,6 +251,10 @@ Invariants:
    must stay within `isize::MAX`.
 7. Every byte of the mapping is initialized (zeroed by the kernel at mapping
    time) and remains initialized. No `MaybeUninit` tracking is needed.
+   **Superseded by the 2026-10-24 design:** kernel-zeroed bytes are not
+   initialized `T` values for arbitrary `T`. The generic design exposes spare
+   slots as `MaybeUninit<T>` and tracks initialization per element; see the
+   §5.8 note.
 8. In debug builds, `Mapping` records the process id that created it, and every
    data-touching method asserts the current pid matches. Release builds omit the
    field and the check. The zero-capacity sentinel has no address space and is
@@ -286,6 +300,13 @@ if len == 0 { start = 0; }
 asserts `n <= cap - len` and does `len += n`.
 
 ### 5.3 Public API
+
+> **Superseded API.** The byte-only `ByteRingBuf` surface below was replaced by
+> the generic `RingBuf<T>` API in the 2026-10-24 design. Names, signatures, and
+> the available operations differ: the generic design adds `Drain`, `retain`,
+> `retain_mut`, `map`, `resize`, `split_off`, `append`, `insert`, `remove`,
+> and the rest of the `VecDeque` surface. Consult the 2026-10-24 design or the
+> rustdoc for the current API.
 
 The collection face is `VecDeque<u8>`, minus element shuffling and two-span
 methods, plus the byte/read-path extras. The exact signatures:
@@ -628,6 +649,15 @@ initialized: writes only, no deallocation. Therefore `&[u8]` over any subrange i
 valid, and `writable()` may be a safe `&mut [u8]` rather than
 `&mut [MaybeUninit<u8>]`. This also means a `BufMut` caller that fails to write
 before `advance_mut` cannot read uninitialized memory.
+
+> **Superseded by the 2026-10-24 design.** The argument above holds only for
+> byte elements, where every bit pattern is a valid `u8`. For an arbitrary `T`,
+> zero-filled bytes are not necessarily a valid or initialized `T`. The generic
+> design treats spare slots as `MaybeUninit<T>` and only live elements as
+> initialized; the kernel zero-fill is an OS implementation detail, not an
+> initialization guarantee for `T`. The `BufMut` guarantee survives: for
+> `RingBuf<u8>`, spare memory is exposed as `UninitSlice` and is never readable
+> as initialized bytes until the caller advances.
 
 **Aliasing.** Let `R = [start, start+len) mod cap` (readable) and
 `F = [start+len, start+cap) mod cap` (free). They partition the `cap` byte
