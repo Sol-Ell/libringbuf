@@ -433,6 +433,11 @@ suite (with a small `map` benchmark added if needed) does not show a measurable
 improvement, revert to the simpler loop and keep the rest of the change. This is
 a performance experiment, not a correctness requirement.
 
+Measurement note: quick criterion runs on Linux x86_64 were noisy (roughly
+31–32 µs for the original loop, ~60 µs for the direct-write version, and ~72 µs
+for a re-run of the original). No stable improvement was demonstrated, so the
+original loop was kept and the benchmark retained.
+
 ## 14. Test and verification plan
 
 - Unit and integration tests for each new method: empty, one element, wrapped
@@ -444,15 +449,17 @@ a performance experiment, not a correctness requirement.
 - Drop-accounting tests for `truncate_front`, `prepend`, `prepend_from_slice`,
   `split_off_front`, and `resize_front*`, including panicking clones and
   destructors.
-- A near-full wrapped `resize_front*` regression where the new block is larger
-  than the remaining spare capacity, plus a generator-panic drop-accounting
-  test.
+- A near-full wrapped `resize_front*` regression where the appended block starts
+  at the mirror seam and its alias overlaps the destination, a
+  destination-seam-crossing write case (`0 < start < additional`), a
+  reallocation case, and generator/clone-panic drop-accounting tests.
 - Zeroize tests described in §9, behind `#[cfg(feature = "zeroize")]`.
 - Layout test: four words in all builds; delete pid tests.
 - Tests and benches keep using the hidden `capacity_granularity`; no page-size
   helper is introduced.
-- Panic-boundary tests for `resize_front*` assert that the buffer remains valid
-  and, for non-zero-sized `T`, that the original elements are unchanged.
+- Panic-boundary tests for `resize_front*` assert that the buffer remains valid,
+  that the original elements are unchanged for non-zero-sized `T`, and that the
+  written new elements are dropped exactly once.
 - CI: add a `zeroize` feature test step, include `zeroize` in the MSRV feature
   check, and compile the cross-target checks with all features.
 - Run `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features

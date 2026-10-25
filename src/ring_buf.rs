@@ -543,7 +543,8 @@ impl<T> RingBuf<T> {
     /// Keeps the last `len` readable elements, dropping the rest.
     ///
     /// Does nothing if `len` is greater than or equal to the current
-    /// [`len`](Self::len). This is the front-side counterpart of
+    /// [`len`](Self::len). The capacity is retained and no allocation is
+    /// performed. This is the front-side counterpart of
     /// [`truncate`](Self::truncate). If an element destructor panics, the length
     /// has already been reduced and the buffer remains valid.
     pub fn truncate_front(&mut self, len: usize) {
@@ -993,7 +994,10 @@ impl<T> RingBuf<T> {
     /// # Panics
     ///
     /// Panics if growing fails (see [`reserve`](Self::reserve)), or if
-    /// `T::clone` panics. If a clone panics, the buffer remains valid.
+    /// `T::clone` panics. If a clone panics, the buffer remains valid; for a
+    /// non-zero-sized `T`, the new elements created so far are dropped and the
+    /// original elements remain. For a zero-sized `T`, some new elements may
+    /// remain, and a combined length that overflows `usize` panics.
     pub fn resize_front(&mut self, new_len: usize, value: T)
     where
         T: Clone,
@@ -1030,7 +1034,10 @@ impl<T> RingBuf<T> {
     /// # Panics
     ///
     /// Panics if growing fails (see [`reserve`](Self::reserve)), or if `f`
-    /// panics. If `f` panics, the buffer remains valid.
+    /// panics. If `f` panics, the buffer remains valid; for a non-zero-sized
+    /// `T`, the new elements created so far are dropped and the original
+    /// elements remain. For a zero-sized `T`, some new elements may remain, and
+    /// a combined length that overflows `usize` panics.
     pub fn resize_front_with<F>(&mut self, new_len: usize, mut f: F)
     where
         F: FnMut() -> T,

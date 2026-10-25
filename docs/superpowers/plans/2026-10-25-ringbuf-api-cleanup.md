@@ -735,12 +735,16 @@ for the first `additional - 1` calls and moves it on the last call. This keeps
 the "owned value fills the slot next to the old front" convention and the
 `additional - 1` clone count.
 
-- [ ] **Step 5: Add the near-full wrapped regressions**
+- [ ] **Step 5: Add the seam-crossing and near-full regressions**
 
-Add `tests/resize_front.rs` with the near-full wrapped order test and the
-drop-accounting test (the block bigger than the remaining spare capacity), plus
-a generator-panic drop-accounting test. These must fail against the old
-resize-then-copy implementation and pass against the direct-front-write one.
+Add `tests/resize_front.rs` covering: a near-full wrapped case where the
+appended block starts at the mirror seam and its alias would overlap the
+destination; a destination-seam-crossing case with `0 < start < additional`; a
+reallocation case; distinct tracked clones for `resize_front`; and
+generator/clone-panic drop accounting that asserts the whole original sequence
+and exact drop counts. These must fail against the old resize-then-copy
+implementation for the aliasing cases and pass against the direct-front-write
+one.
 
 - [ ] **Step 6: Run the tests to verify they pass**
 
