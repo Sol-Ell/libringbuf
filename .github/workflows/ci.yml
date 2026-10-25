@@ -71,6 +71,11 @@ jobs:
       # The bench target requires `bytes`, so it is compiled explicitly.
       - name: Build benchmarks
         run: cargo bench --locked --no-run --features bytes
+      # Verify the declared minimum bytes version still compiles and passes.
+      - name: Test minimum bytes version
+        run: |
+          cargo update -p bytes --precise 1.0.0
+          cargo test --locked --features bytes
 
   msrv:
     name: msrv (Rust 1.85)
@@ -121,6 +126,8 @@ jobs:
           - x86_64-pc-windows-msvc
           - x86_64-apple-darwin
           - aarch64-apple-darwin
+          - aarch64-linux-android
+          - x86_64-unknown-freebsd
           - i686-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v5
@@ -134,6 +141,6 @@ jobs:
       - name: Add target
         run: rustup target add ${{ matrix.target }}
       # Compile-only: these targets cannot be linked on a Linux runner, and a
-      # full runtime test needs a native macOS/Windows machine.
+      # full runtime test needs a native target machine.
       - name: Check library and tests
         run: cargo check --locked --lib --tests --all-features --target ${{ matrix.target }}

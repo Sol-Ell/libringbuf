@@ -8,7 +8,14 @@ description = "Double-mapped ring buffer whose readable and spare regions are ea
 readme = "README.md"
 keywords = ["ring-buffer", "mmap", "zero-copy", "buffer"]
 categories = ["memory-management", "network-programming"]
-include = ["src/**/*", "Cargo.toml", "README.md", "LICENSE-*", "benches/**/*", "examples/**/*"]
+include = [
+    "src/**/*",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE-*",
+    "benches/**/*",
+    "examples/**/*",
+]
 
 [features]
 default = []
@@ -17,7 +24,7 @@ serde = ["dep:serde"]
 zeroize = ["dep:zeroize"]
 
 [dependencies]
-bytes = { version = "1.12", optional = true, default-features = false }
+bytes = { version = "1.0", optional = true, default-features = false }
 serde = { version = "1.0", optional = true, default-features = false }
 zeroize = { version = "1", optional = true, default-features = false }
 

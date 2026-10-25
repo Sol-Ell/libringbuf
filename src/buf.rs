@@ -148,8 +148,8 @@ mod tests {
             b.put_slice(&std::vec![0u8; g + 1]);
         }));
         assert!(got.is_err());
-        // bytes 1.12's default put_slice checks remaining_mut before writing,
-        // so the fixed-capacity buffer is unchanged and never grew.
+        // bytes' default put_slice has checked remaining_mut before writing
+        // since 1.0, so the fixed-capacity buffer is unchanged and never grew.
         assert_eq!(b.len(), 0);
         assert_eq!(b.capacity(), g);
     }

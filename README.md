@@ -115,14 +115,16 @@ child.
 | Platform | Status |
 | --- | --- |
 | Linux | Supported; runtime-tested |
-| Android | Supported |
+| Android | Supported; compile-checked |
 | macOS | Supported; compile-checked |
-| FreeBSD / NetBSD / OpenBSD / DragonFly BSD | Supported |
+| FreeBSD | Supported; compile-checked |
+| NetBSD / OpenBSD / DragonFly BSD | Supported |
 | Windows 10 1803+ / Server 2016+ | Supported; compile-checked |
 
-The macOS and Windows implementations are compile-checked in CI; their native
-runtime verification is still pending. Unsupported targets, including wasm,
-iOS/tvOS/watchOS, and bare metal, are rejected at compile time.
+Only Linux is runtime-tested here; macOS, Windows, Android, and FreeBSD are
+compile-checked in CI, and the remaining BSDs are supported but not compiled in
+CI. Unsupported targets, including wasm, iOS/tvOS/watchOS, and bare metal, are
+rejected at compile time.
 
 The library is `#![no_std]` and uses `core` plus platform support code. Tests
 and benchmarks use `std`.
