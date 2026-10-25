@@ -50,6 +50,8 @@ jobs:
         run: cargo test --locked --features bytes
       - name: Test (serde)
         run: cargo test --locked --features serde
+      - name: Test (zeroize)
+        run: cargo test --locked --features zeroize
       - name: Test (all features)
         run: cargo test --locked --all-features
       # The README is the crate-level docs, so its examples are doctests.
@@ -89,7 +91,7 @@ jobs:
       # `cargo check --lib` does not build dev-dependencies, so serde_json does
       # not constrain this feature check.
       - name: Check optional features on MSRV
-        run: cargo check --locked --lib --no-default-features --features bytes,serde
+        run: cargo check --locked --lib --no-default-features --features bytes,serde,zeroize
 
   docker:
     name: docker (debian, alpine, valgrind)
@@ -134,4 +136,4 @@ jobs:
       # Compile-only: these targets cannot be linked on a Linux runner, and a
       # full runtime test needs a native macOS/Windows machine.
       - name: Check library and tests
-        run: cargo check --locked --lib --tests --target ${{ matrix.target }}
+        run: cargo check --locked --lib --tests --all-features --target ${{ matrix.target }}
