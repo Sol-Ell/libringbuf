@@ -591,13 +591,8 @@ fn map_fallback(c: &mut Criterion) {
                 ring
             },
             |ring| {
-                let mapped: RingBuf<[u8; 3]> = ring.map(|value| {
-                    [
-                        value as u8,
-                        (value >> 8) as u8,
-                        (value >> 16) as u8,
-                    ]
-                });
+                let mapped: RingBuf<[u8; 3]> =
+                    ring.map(|value| [value as u8, (value >> 8) as u8, (value >> 16) as u8]);
                 black_box(mapped);
             },
             BatchSize::SmallInput,

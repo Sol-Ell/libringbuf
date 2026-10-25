@@ -121,10 +121,7 @@ impl<T> Mapping<T> {
         } else {
             this.base.cast::<U>()
         };
-        Mapping {
-            base,
-            cap,
-        }
+        Mapping { base, cap }
     }
 }
 

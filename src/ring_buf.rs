@@ -246,9 +246,8 @@ impl<T> RingBuf<T> {
         // view. The two views alias, so zeroizing the first view wipes both.
         // No element references remain because the caller has already cleared
         // the buffer.
-        let storage = unsafe {
-            slice::from_raw_parts_mut(self.mapping.as_ptr().cast::<u8>(), bytes)
-        };
+        let storage =
+            unsafe { slice::from_raw_parts_mut(self.mapping.as_ptr().cast::<u8>(), bytes) };
         storage.zeroize();
     }
 
