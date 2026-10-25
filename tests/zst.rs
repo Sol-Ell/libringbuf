@@ -140,3 +140,22 @@ fn zst_truncate_front_updates_the_count() {
     drop(b);
     assert_eq!(drops(), 5);
 }
+
+#[test]
+fn zst_prepend_updates_counts() {
+    let mut b = RingBuf::<Zst>::new();
+    let mut other = RingBuf::<Zst>::new();
+    other.push_back(Zst);
+    other.push_back(Zst);
+    b.push_back(Zst);
+    b.prepend(&mut other);
+    assert_eq!((b.len(), other.len()), (3, 0));
+    let src = [Zst, Zst];
+    b.prepend_from_slice(&src);
+    // The source array owns separate zero-sized values; forget it so the
+    // assertion below counts only the values owned by `b`.
+    std::mem::forget(src);
+    assert_eq!(b.len(), 5);
+    drop(b);
+    assert_eq!(drops(), 5);
+}

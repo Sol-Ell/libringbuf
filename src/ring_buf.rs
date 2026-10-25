@@ -907,6 +907,36 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
+    /// Prepends a clone of every element in `src` to the front of the buffer.
+    ///
+    /// The elements keep their original order. The buffer grows if it does not
+    /// have room.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if
+    /// `T::clone` panics. If a clone panics, some elements may already have been
+    /// prepended; the buffer remains valid.
+    pub fn prepend_from_slice(&mut self, src: &[T])
+    where
+        T: Clone,
+    {
+        if src.is_empty() {
+            return;
+        }
+        if Self::SIZE == 0 {
+            self.len
+                .checked_add(src.len())
+                .expect("capacity overflow while prepending");
+        }
+        self.reserve(src.len());
+        for item in src.iter().rev() {
+            self.push_front(item.clone());
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+    }
+
     /// Resizes the buffer to `new_len` elements.
     ///
     /// If `new_len` is greater than [`len`](Self::len), the buffer is extended
@@ -1071,6 +1101,43 @@ impl<T> RingBuf<T> {
             self.debug_assert_invariants();
             other.debug_assert_invariants();
         }
+    }
+
+    /// Moves every element of `other` to the front of this buffer.
+    ///
+    /// The elements keep their order. `other` keeps its capacity and becomes
+    /// empty. This buffer grows if it does not have room.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if the
+    /// combined length overflows for a zero-sized `T`. A failed reservation
+    /// leaves both buffers unchanged.
+    pub fn prepend(&mut self, other: &mut Self) {
+        let count = other.len;
+        if count == 0 {
+            return;
+        }
+        if Self::SIZE == 0 {
+            self.len = self
+                .len
+                .checked_add(count)
+                .expect("capacity overflow while prepending");
+            other.len = 0;
+            other.start = 0;
+            #[cfg(debug_assertions)]
+            {
+                self.debug_assert_invariants();
+                other.debug_assert_invariants();
+            }
+            return;
+        }
+        self.reserve(count);
+        while let Some(value) = other.pop_back() {
+            self.push_front(value);
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
     }
 
     /// Inserts `value` at logical position `index`, shifting later elements

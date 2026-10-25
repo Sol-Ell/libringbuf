@@ -277,3 +277,18 @@ fn truncate_front_drops_the_prefix_exactly_once() {
     drop(b);
     assert_eq!(n.load(Ordering::SeqCst), 4);
 }
+
+#[test]
+fn prepend_moves_without_dropping() {
+    let n = counter();
+    let mut b = RingBuf::new();
+    b.push_back(D(3, n.clone()));
+    let mut other = RingBuf::new();
+    other.push_back(D(1, n.clone()));
+    other.push_back(D(2, n.clone()));
+    b.prepend(&mut other);
+    assert_eq!(n.load(Ordering::SeqCst), 0);
+    assert!(other.is_empty());
+    drop(b);
+    assert_eq!(n.load(Ordering::SeqCst), 3);
+}

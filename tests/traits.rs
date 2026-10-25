@@ -222,3 +222,29 @@ fn extend_from_slice_clone_panic_keeps_a_wrapped_prefix() {
     b.clear();
     assert_eq!(drops.load(Ordering::SeqCst), cap / 2 + 1);
 }
+
+#[test]
+fn prepend_from_slice_clone_panic_keeps_a_valid_buffer() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let clones = Arc::new(AtomicUsize::new(0));
+    let make = |value: u32| PanicOnClone {
+        value,
+        drops: Arc::clone(&drops),
+        clones: Arc::clone(&clones),
+    };
+
+    let mut b = RingBuf::new();
+    b.push_back(make(9));
+    let src = [make(1), make(2), make(3)];
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        b.prepend_from_slice(&src);
+    }));
+    assert!(result.is_err());
+    // The buffer stays valid; the exact number of prepended elements is not
+    // part of the contract.
+    assert!(b.len() >= 1);
+    assert_eq!(b.back().map(|item| item.value), Some(9));
+}

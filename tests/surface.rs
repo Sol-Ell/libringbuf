@@ -257,3 +257,49 @@ fn truncate_front_handles_a_wrapped_buffer() {
     b.truncate_front(3);
     assert_eq!(b.as_slice(), &[7, 7, 9]);
 }
+
+#[test]
+fn prepend_moves_other_to_the_front_and_empties_it() {
+    let mut b = RingBuf::new();
+    b.extend_from_slice(&[3u8, 4]);
+    let mut other = RingBuf::new();
+    other.extend_from_slice(&[1u8, 2]);
+    let other_capacity = other.capacity();
+
+    b.prepend(&mut other);
+
+    assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
+    assert!(other.is_empty());
+    assert_eq!(other.capacity(), other_capacity);
+}
+
+#[test]
+fn prepend_from_slice_keeps_source_order() {
+    let mut b = RingBuf::new();
+    b.extend_from_slice(&[3u8, 4]);
+    b.prepend_from_slice(&[1, 2]);
+    assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
+    b.prepend_from_slice(&[]);
+    assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
+}
+
+#[test]
+fn prepend_handles_a_wrapped_receiver_and_source() {
+    let g = RingBuf::<u8>::capacity_granularity();
+    let mut b = RingBuf::<u8>::with_capacity(2 * g);
+    let cap = b.capacity();
+    b.extend_from_slice(&vec![3u8; cap]);
+    b.drain(..cap / 2).for_each(drop);
+    b.push_back(4);
+
+    let mut other = RingBuf::<u8>::with_capacity(2 * g);
+    other.extend_from_slice(&vec![1u8; cap / 2]);
+    other.drain(..cap / 4).for_each(drop);
+    other.push_back(2);
+
+    let mut expected = other.as_slice().to_vec();
+    expected.extend_from_slice(b.as_slice());
+
+    b.prepend(&mut other);
+    assert_eq!(b.as_slice(), &expected[..]);
+}
