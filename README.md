@@ -8,34 +8,22 @@ always one contiguous slice.
 A conventional ring buffer wraps around its backing storage, so its readable
 and free regions can each be split into two slices. Every parser, vectored I/O
 call, and bulk copy then has to handle the split or move data to the front.
-`libringbuf` removes that choice: a buffer maps one region of physical memory
-twice, back to back, so its contents are always one `&[T]` and its spare
-capacity is always one `&mut [MaybeUninit<T>]`, even when the logical contents
-wrap.
+`libringbuf` removes that choice: the readable elements are always one `&[T]`
+and the spare capacity is always one `&mut [MaybeUninit<T>]`, even when the
+logical contents wrap.
 
-The implementation keeps two indices, `start` and `len`, over the mirrored
-mapping. Reading, pushing, and popping at either end only adjust those indices;
-they never copy the live contents. The mapping is reserved at capacity time,
-capacity is measured in elements, and the byte capacity is rounded to the
-platform's mapping granularity. Reads and writes in steady state allocate
-nothing.
-
-Compared with `VecDeque`, the collection surface is familiar — push and pop at
-both ends, indexing, `insert`/`remove`, `drain`, `retain`, `resize`,
-`split_off`, `append`, `extend_from_slice`, and iterators — but slice access is
-different. `as_slice` and `spare_capacity_mut` each return a single span
-instead of a front/back pair, which is the reason to use this crate. The
-checked-index removals are also different: `remove`, `swap_remove_front`, and
-`swap_remove_back` return `T` and panic when the index is out of bounds; the
-non-panicking `try_remove`, `try_swap_remove_front`, and
-`try_swap_remove_back` return `Option<T>` and leave the buffer unchanged.
+The collection surface is familiar: push and pop at both ends, indexing,
+`insert`/`remove`, `drain`, `retain`, `resize`, `split_off`, `append`,
+`extend_from_slice`, front-side counterparts such as `prepend` and
+`truncate_front`, and iterators. Slice operations are available through
+`Deref`/`DerefMut`.
 
 The main benefits are one-span reads and writes, O(1) front and back
 operations, no copy-to-front fallback, and support for any `T`, including
 `Drop` types and zero-sized types. The main costs are two times the virtual
-address space, one mapping per buffer, platform and fork restrictions,
-capacity rounded to the mapping granularity, an alignment limit for
-non-zero-sized types, and a single-owner design rather than a concurrent queue.
+address space, one backing allocation per buffer, the platform and fork
+restrictions, a capacity that may exceed the request, an alignment limit for
+some element types, and a single-owner design rather than a concurrent queue.
 
 ## Install
 
@@ -47,16 +35,17 @@ now:
 libringbuf = { path = "../libringbuf" }
 ```
 
-Both optional integrations are off by default:
+The optional integrations are off by default:
 
 | Feature | Default | Adds |
 | --- | --- | --- |
 | `bytes` | off | `bytes::Buf` and `bytes::BufMut` for `RingBuf<u8>` |
 | `serde` | off | `Serialize` and `Deserialize` for `RingBuf<T>` |
+| `zeroize` | off | `zeroize::Zeroize` for `RingBuf<T>` |
 
 ```toml
 [dependencies]
-libringbuf = { path = "../libringbuf", features = ["bytes", "serde"] }
+libringbuf = { path = "../libringbuf", features = ["bytes", "serde", "zeroize"] }
 ```
 
 ## Quick start
@@ -88,14 +77,13 @@ The full surface, with examples, is in the generated rustdoc: run
 
 - Capacity is counted in elements. For `RingBuf<u8>` it is also the capacity in
   bytes; for other types the byte capacity is `capacity() * size_of::<T>()`.
-- The byte capacity is always either zero or a multiple of the platform
-  granularity, which `capacity_granularity()` returns. Requests round up, so
-  `with_capacity(1)` may allocate more than one element's worth of space.
-- For a non-zero-sized `T` with a non-zero capacity, `align_of::<T>()` must not
-  exceed `capacity_granularity()`. An over-aligned type makes construction and
-  reservation fail with `TryReserveError`: `with_capacity`, `reserve`, and the
-  other infallible methods panic, while the `try_*` methods return the error. A
-  zero-capacity buffer still works.
+- A request reserves at least the requested number of elements, but the actual
+  capacity may be larger. `with_capacity(1)` may allocate more than one
+  element's worth of space.
+- Some element types with very large alignment are not supported. Construction
+  and reservation fail with `TryReserveError`: the infallible methods panic,
+  while the `try_*` methods return the error. A zero-capacity buffer still
+  works.
 - Zero-sized types: a buffer whose element type is zero-sized never allocates,
   even when over-aligned. Its `capacity()` is `usize::MAX`, and it is limited
   only by the length counter. A `map` from a zero-sized source to a
@@ -105,34 +93,26 @@ The full surface, with examples, is in the generated rustdoc: run
 
 ## Fork is not supported
 
-The backing memory is shared with a forked child, so fork is not a supported
-buffer lifetime. Create buffers after `fork()`, in the process that will use
-them, and never use one buffer in both the parent and the child.
+Fork is not a supported buffer lifetime. Create buffers after `fork()`, in the
+process that will use them, and never use one buffer in both the parent and the
+child.
 
 ## Platform support
 
-| Platform | Backend | Status |
-| --- | --- | --- |
-| Linux x86_64 | `memfd_create` + `mmap` twice | Supported; runtime-tested |
-| Linux aarch64 | `memfd_create` + `mmap` twice | Untested; no aarch64-Linux CI leg |
-| macOS x86_64 / aarch64 | `shm_open` + `mmap` twice | Implemented; compile-checked, runtime verification pending |
-| Windows 10 1803+ / Server 2016+ x86_64 | pagefile-backed section + two views | Implemented; compile-checked, runtime verification pending |
-| Android | `memfd_create` syscall | Tier 2 |
-| FreeBSD / NetBSD / OpenBSD / DragonFly | `shm_open` | Tier 2 |
-| 32-bit targets | Same backends; capacity capped at about 1 GiB | Tier 2 |
+| Platform | Status |
+| --- | --- |
+| Linux | Supported; runtime-tested |
+| Android | Supported |
+| macOS | Supported; compile-checked |
+| FreeBSD / NetBSD / OpenBSD / DragonFly BSD | Supported |
+| Windows 10 1803+ / Server 2016+ | Supported; compile-checked |
 
-Only Linux x86_64 has a runtime-tested backend in this repository. The macOS
-and Windows backends are implemented and compile-checked in CI, but their native
-runtime verification is still pending.
+The macOS and Windows implementations are compile-checked in CI; their native
+runtime verification is still pending. Unsupported targets, including wasm,
+iOS/tvOS/watchOS, and bare metal, are rejected at compile time.
 
-Windows resolves `VirtualAlloc2` and `MapViewOfFile3` at runtime, so binaries
-still load on older Windows versions and fallible construction returns an error
-instead of failing the loader. Unsupported targets, including wasm, iOS/tvOS/
-watchOS, and bare metal, are rejected at compile time with a message naming the
-supported platforms.
-
-The library is `#![no_std]` and uses `core` plus the platform backend crates.
-Tests and benchmarks use `std`.
+The library is `#![no_std]` and uses `core` plus platform support code. Tests
+and benchmarks use `std`.
 
 ## MSRV
 
