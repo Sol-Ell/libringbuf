@@ -544,7 +544,8 @@ impl<T> RingBuf<T> {
     ///
     /// Does nothing if `len` is greater than or equal to the current
     /// [`len`](Self::len). This is the front-side counterpart of
-    /// [`truncate`](Self::truncate).
+    /// [`truncate`](Self::truncate). If an element destructor panics, the length
+    /// has already been reduced and the buffer remains valid.
     pub fn truncate_front(&mut self, len: usize) {
         if len >= self.len {
             return;
@@ -887,14 +888,15 @@ impl<T> RingBuf<T> {
 
     /// Prepends a clone of every element in `src` to the front of the buffer.
     ///
-    /// The elements keep their original order. The buffer grows if it does not
-    /// have room.
+    /// The elements keep their original order. Does nothing if `src` is empty.
+    /// The buffer grows if it does not have room.
     ///
     /// # Panics
     ///
     /// Panics if growing fails (see [`reserve`](Self::reserve)), or if
     /// `T::clone` panics. If a clone panics, some elements may already have been
-    /// prepended; the buffer remains valid.
+    /// prepended; the buffer remains valid. For a zero-sized `T`, the combined
+    /// length is checked before cloning and overflow panics.
     pub fn prepend_from_slice(&mut self, src: &[T])
     where
         T: Clone,
@@ -991,8 +993,7 @@ impl<T> RingBuf<T> {
     /// # Panics
     ///
     /// Panics if growing fails (see [`reserve`](Self::reserve)), or if
-    /// `T::clone` panics. If a clone panics, some new elements may remain at the
-    /// back; the buffer remains valid.
+    /// `T::clone` panics. If a clone panics, the buffer remains valid.
     pub fn resize_front(&mut self, new_len: usize, value: T)
     where
         T: Clone,
@@ -1002,30 +1003,19 @@ impl<T> RingBuf<T> {
             return;
         }
         let additional = new_len - self.len;
-        let old_len = self.len;
-        self.resize(new_len, value);
-        if Self::SIZE != 0 {
-            let cap = self.mapping.len();
-            let start = self.start;
-            let new_start = if start >= additional {
-                start - additional
+        let mut remaining = additional;
+        let mut value = Some(value);
+        self.resize_front_with(new_len, || {
+            remaining -= 1;
+            if remaining == 0 {
+                value.take().expect("resize_front value is available")
             } else {
-                start + cap - additional
-            };
-            // SAFETY: the source is the `additional` initialized elements
-            // appended at `start + old_len`; the destination is the free span
-            // `new_start..start`. Both lie inside the live mirrored mapping and
-            // may overlap, so `ptr::copy` (memmove) is used. Ownership moves
-            // bitwise, and the stale source copies lie outside the new live
-            // span.
-            unsafe {
-                let base = self.mapping.as_ptr();
-                ptr::copy(base.add(start + old_len), base.add(new_start), additional);
+                value
+                    .as_ref()
+                    .expect("resize_front value is available")
+                    .clone()
             }
-            self.start = new_start;
-        }
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
+        });
     }
 
     /// Resizes the buffer to `new_len` elements at the front, calling `f` once
@@ -1040,9 +1030,8 @@ impl<T> RingBuf<T> {
     /// # Panics
     ///
     /// Panics if growing fails (see [`reserve`](Self::reserve)), or if `f`
-    /// panics. If `f` panics, some new elements may remain at the back; the
-    /// buffer remains valid.
-    pub fn resize_front_with<F>(&mut self, new_len: usize, f: F)
+    /// panics. If `f` panics, the buffer remains valid.
+    pub fn resize_front_with<F>(&mut self, new_len: usize, mut f: F)
     where
         F: FnMut() -> T,
     {
@@ -1051,25 +1040,74 @@ impl<T> RingBuf<T> {
             return;
         }
         let additional = new_len - self.len;
-        let old_len = self.len;
-        self.resize_with(new_len, f);
-        if Self::SIZE != 0 {
-            let cap = self.mapping.len();
-            let start = self.start;
-            let new_start = if start >= additional {
-                start - additional
-            } else {
-                start + cap - additional
-            };
-            // SAFETY: as in `resize_front`; the source block is the `additional`
-            // appended elements and the destination is the free span before the
-            // old front. The overlapping move is handled by `ptr::copy`.
-            unsafe {
-                let base = self.mapping.as_ptr();
-                ptr::copy(base.add(start + old_len), base.add(new_start), additional);
+
+        if Self::SIZE == 0 {
+            self.len
+                .checked_add(additional)
+                .expect("capacity overflow while resizing");
+            for _ in 0..additional {
+                self.push_front(f());
             }
-            self.start = new_start;
+            #[cfg(debug_assertions)]
+            self.debug_assert_invariants();
+            return;
         }
+
+        self.reserve(additional);
+        let cap = self.mapping.len();
+        let start = self.start;
+        let new_start = if start >= additional {
+            start - additional
+        } else {
+            start + cap - additional
+        };
+        let base = self.mapping.as_ptr();
+
+        // Drops the already-written new elements if `f` panics.
+        struct DropWritten<T> {
+            base: *mut T,
+            start: usize,
+            written: usize,
+            armed: bool,
+        }
+
+        impl<T> Drop for DropWritten<T> {
+            fn drop(&mut self) {
+                if self.armed && self.written != 0 {
+                    // SAFETY: the loop wrote `written` initialized values at
+                    // `start .. start + written`; they are outside the old live
+                    // span and are dropped exactly once here during unwinding.
+                    unsafe {
+                        ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
+                            self.base.add(self.start),
+                            self.written,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut guard = DropWritten {
+            base,
+            start: new_start,
+            written: 0,
+            armed: true,
+        };
+        for index in 0..additional {
+            let value = f();
+            // SAFETY: `reserve` made `len + additional <= cap`, so the
+            // `additional` slots immediately before the old front are spare.
+            // The span `new_start .. new_start + additional` lies inside the
+            // double-view mapping, and each slot is uninitialized until this
+            // `write`.
+            unsafe {
+                base.add(new_start + index).write(value);
+            }
+            guard.written += 1;
+        }
+        guard.armed = false;
+        self.start = new_start;
+        self.len = new_len;
         #[cfg(debug_assertions)]
         self.debug_assert_invariants();
     }
@@ -1374,9 +1412,7 @@ impl<T> RingBuf<T> {
     /// if `index >= len`.
     ///
     /// Unlike [`remove`](Self::remove), this method does not panic for an
-    /// out-of-bounds index; the buffer is left unchanged in that case. In debug
-    /// builds it still panics if the buffer is accessed from a different
-    /// process, like every other operation.
+    /// out-of-bounds index; the buffer is left unchanged in that case.
     pub fn try_remove(&mut self, index: usize) -> Option<T> {
         if index < self.len {
             Some(self.remove(index))
