@@ -9,10 +9,9 @@ use crate::RingBuf;
 
 /// A draining iterator over a range of a [`RingBuf`].
 ///
-/// Creating the iterator detaches the range from the buffer, so
-/// [`RingBuf::len`] is lowered immediately and the buffer stays consistent even
-/// if the iterator is forgotten. Dropping the iterator drops the elements that
-/// were not yielded; forgetting it leaks them.
+/// Removing the iterator's range lowers [`RingBuf::len`] immediately, so the
+/// buffer stays consistent even if the iterator is forgotten. Dropping the
+/// iterator drops the elements that were not yielded; forgetting it leaks them.
 ///
 /// Elements are yielded in logical order, from the front of the range to its
 /// back, and [`next_back`](DoubleEndedIterator::next_back) yields them in
@@ -167,10 +166,9 @@ impl<T> Drop for Drain<'_, T> {
 impl<T> RingBuf<T> {
     /// Removes the elements in `range` and returns them as a [`Drain`].
     ///
-    /// The range is detached immediately: [`len`](Self::len) shrinks before the
-    /// iterator yields anything, and the remaining elements keep their logical
-    /// order. A prefix or suffix range is O(1); a middle range rotates the live
-    /// span in place, which is O(n). The capacity is unchanged.
+    /// [`len`](Self::len) shrinks before the iterator yields anything, and the
+    /// remaining elements keep their logical order. A prefix or suffix range is
+    /// O(1); a middle range is O(n). The capacity is unchanged.
     ///
     /// Dropping the iterator drops the elements it did not yield. Forgetting it
     /// leaks them but still leaves the buffer consistent.

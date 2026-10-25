@@ -11,10 +11,9 @@ use crate::RingBuf;
 /// end, so the iterator is double-ended; it is also an [`ExactSizeIterator`]
 /// and a [`FusedIterator`].
 ///
-/// The iterator owns the buffer, so the mirrored mapping stays alive exactly
-/// as long as the iterator and is unmapped when it is dropped. Iteration
-/// itself never allocates. It is `Send` when `T: Send` and `Sync` when
-/// `T: Sync`, inheriting the buffer's conditional bounds.
+/// The iterator owns the buffer and its allocation for as long as it lives.
+/// Iteration itself never allocates. It is `Send` when `T: Send` and `Sync`
+/// when `T: Sync`, inheriting the buffer's conditional bounds.
 pub struct IntoIter<T> {
     buf: RingBuf<T>,
 }

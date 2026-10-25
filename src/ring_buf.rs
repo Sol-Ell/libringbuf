@@ -18,11 +18,12 @@ use crate::os::granularity;
 /// `isize::MAX` keeps every pointer offset within `isize::MAX`.
 const MAX_BYTES: usize = isize::MAX as usize / 2;
 
-/// A growable ring buffer backed by a twice-mapped region of memory.
+/// A growable ring buffer whose readable and spare regions are each one
+/// contiguous slice.
 ///
 /// The readable elements are always exposed as one contiguous slice through
-/// [`as_slice`](Self::as_slice), even when the logical region crosses the end
-/// of the buffer, because the backing memory is mapped twice. Likewise,
+/// [`as_slice`](Self::as_slice), even when the logical region would wrap in a
+/// conventional ring buffer. Likewise,
 /// [`spare_capacity_mut`](Self::spare_capacity_mut) exposes every spare slot as
 /// one contiguous `MaybeUninit` slice.
 ///
@@ -46,8 +47,8 @@ impl<T> RingBuf<T> {
 
     /// Creates an empty buffer with capacity zero and no allocation.
     ///
-    /// For a zero-sized `T` the capacity is `usize::MAX`, but no memory is
-    /// mapped.
+    /// For a zero-sized `T` the capacity is `usize::MAX`, but no allocation is
+    /// performed.
     pub fn new() -> Self {
         Self {
             mapping: Mapping::empty(),
@@ -64,8 +65,7 @@ impl<T> RingBuf<T> {
     /// # Panics
     ///
     /// Panics if the requested capacity cannot be provided, including capacity
-    /// overflow, an unsupported element alignment, or an operating-system
-    /// mapping failure.
+    /// overflow, an unsupported element alignment, or an allocation failure.
     pub fn with_capacity(capacity: usize) -> Self {
         Self::try_with_capacity(capacity).unwrap_or_else(|err| panic!("{err}"))
     }
@@ -77,10 +77,9 @@ impl<T> RingBuf<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`TryReserveError`] if the requested capacity overflows the
-    /// maximum supported capacity, if `align_of::<T>()` exceeds the platform
-    /// granularity, or if the operating system cannot provide the mirrored
-    /// mapping (including unsupported platforms).
+    /// Returns [`TryReserveError`] if the requested capacity cannot be
+    /// provided, including capacity overflow, an unsupported element alignment,
+    /// or an allocation failure (including unsupported platforms).
     pub fn try_with_capacity(capacity: usize) -> Result<Self, TryReserveError> {
         if capacity == 0 || Self::SIZE == 0 {
             // `Mapping::empty` carries `usize::MAX` for zero-sized types.
@@ -123,7 +122,7 @@ impl<T> RingBuf<T> {
         self.len == self.mapping.len()
     }
 
-    /// Returns the allocation granularity used for mirrored mappings.
+    /// Returns the allocation granularity.
     ///
     /// This exists for the test and benchmark suites and is not part of the
     /// documented API.
@@ -136,10 +135,6 @@ impl<T> RingBuf<T> {
     }
 
     /// Returns all readable elements as one contiguous slice.
-    ///
-    /// The slice is empty when [`is_empty`](Self::is_empty) is true. This
-    /// method has no branch on `len` in release builds; only the debug-only
-    /// process check runs before the slice is built.
     #[inline]
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: `mapping` owns a live `2 * cap * size_of::<T>()` byte
@@ -155,9 +150,6 @@ impl<T> RingBuf<T> {
     }
 
     /// Returns all readable elements as one contiguous mutable slice.
-    ///
-    /// The slice is empty when [`is_empty`](Self::is_empty) is true. As with
-    /// [`as_slice`](Self::as_slice), release builds have no branch on `len`.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: as in `as_slice`, the span lies entirely inside the live
@@ -323,9 +315,7 @@ impl<T> RingBuf<T> {
     ///
     /// # Panics
     ///
-    /// Panics if growing overflows the maximum supported capacity, if the
-    /// element alignment exceeds the platform granularity, or if the operating
-    /// system refuses the new mapping.
+    /// Panics if growing fails.
     pub fn push_back(&mut self, value: T) {
         if self.is_full() {
             self.reserve(1);
@@ -339,9 +329,7 @@ impl<T> RingBuf<T> {
     ///
     /// # Panics
     ///
-    /// Panics if growing overflows the maximum supported capacity, if the
-    /// element alignment exceeds the platform granularity, or if the operating
-    /// system refuses the new mapping.
+    /// Panics if growing fails.
     pub fn push_front(&mut self, value: T) {
         if self.is_full() {
             self.reserve(1);
@@ -535,8 +523,7 @@ impl<T> RingBuf<T> {
     /// rest.
     ///
     /// Does nothing if `len` is greater than or equal to the current
-    /// [`len`](Self::len). The mapping and capacity are retained. When `len` is
-    /// zero the buffer becomes empty and `start` is reset to zero.
+    /// [`len`](Self::len). The capacity is retained.
     pub fn truncate(&mut self, len: usize) {
         if len >= self.len {
             #[cfg(debug_assertions)]
@@ -567,8 +554,7 @@ impl<T> RingBuf<T> {
         drop(self.drain(..remove));
     }
 
-    /// Removes all readable elements, dropping them and keeping the mapping and
-    /// capacity.
+    /// Removes all readable elements, dropping them and keeping the capacity.
     pub fn clear(&mut self) {
         self.truncate(0);
     }
@@ -637,8 +623,7 @@ impl<T> RingBuf<T> {
     ///
     /// Elements are visited in logical order and the surviving elements keep
     /// their relative order. Rejected elements are dropped as they are found.
-    /// The mapping and capacity are unchanged, and `start` stays where it is
-    /// unless the buffer becomes empty.
+    /// The capacity is unchanged.
     ///
     /// # Panics
     ///
@@ -657,9 +642,8 @@ impl<T> RingBuf<T> {
     ///
     /// Elements are visited in logical order and the surviving elements keep
     /// their relative order. Rejected elements are dropped as they are found.
-    /// The mapping and capacity are unchanged, and `start` stays where it is
-    /// unless the buffer becomes empty. For a zero-sized `T`, only the element
-    /// count changes, but `f` is still called once per element.
+    /// The capacity is unchanged. For a zero-sized `T`, only the element count
+    /// changes, but `f` is still called once per element.
     ///
     /// # Panics
     ///
@@ -829,10 +813,8 @@ impl<T> RingBuf<T> {
     ///
     /// # Panics
     ///
-    /// Panics if growing overflows the maximum supported capacity, if the
-    /// element alignment exceeds the platform granularity, if the operating
-    /// system refuses the new mapping, or if `T::clone` panics. If a clone
-    /// panics, the elements cloned before it remain in the buffer.
+    /// Panics if growing fails, or if `T::clone` panics. If a clone panics, the
+    /// elements cloned before it remain in the buffer.
     #[inline]
     pub fn extend_from_slice(&mut self, src: &[T])
     where
@@ -938,8 +920,9 @@ impl<T> RingBuf<T> {
     ///
     /// If `new_len` is greater than [`len`](Self::len), the buffer is extended
     /// with clones of `value`: like `VecDeque::resize`, every new slot except the
-    /// last receives a clone, and the owned `value` fills the last one. The
-    /// mapping grows if needed. If `new_len` is smaller, the excess tail is
+    /// last receives a clone, and the owned `value` fills the last one. Growth
+    /// costs O(`k`) element moves when no reallocation is needed, where `k` is
+    /// the number of new elements. If `new_len` is smaller, the excess tail is
     /// shortened and dropped.
     ///
     /// # Panics
@@ -971,8 +954,10 @@ impl<T> RingBuf<T> {
     /// element.
     ///
     /// If `new_len` is greater than [`len`](Self::len), the buffer grows and
-    /// each new slot is filled with a value produced by `f`. If `new_len` is
-    /// smaller, the excess tail is shortened and dropped; `f` is not called.
+    /// each new slot is filled with a value produced by `f`. Growth costs O(`k`)
+    /// element moves when no reallocation is needed, where `k` is the number of
+    /// new elements. If `new_len` is smaller, the excess tail is shortened and
+    /// dropped; `f` is not called.
     ///
     /// # Panics
     ///
@@ -1094,7 +1079,7 @@ impl<T> RingBuf<T> {
     ///
     /// `self` keeps the elements `0..at`; the returned buffer holds `at..len`
     /// in the same order and has capacity for at least that many elements. The
-    /// tail is moved bitwise, so no element is cloned or dropped.
+    /// elements are moved between the buffers without cloning or dropping.
     ///
     /// # Panics
     ///
@@ -1144,7 +1129,7 @@ impl<T> RingBuf<T> {
     ///
     /// `self` keeps the elements `at..len` in the same order; the returned
     /// buffer holds `0..at` and has capacity for at least `at` elements. The
-    /// head is moved bitwise, so no element is cloned or dropped.
+    /// elements are moved between the buffers without cloning or dropping.
     ///
     /// # Panics
     ///
@@ -1196,9 +1181,9 @@ impl<T> RingBuf<T> {
 
     /// Moves every element of `other` to the back of this buffer.
     ///
-    /// The elements are moved bitwise, without cloning or dropping. `other`
-    /// keeps its capacity and becomes empty. This buffer is grown first if it
-    /// does not have room for the appended elements.
+    /// The elements are moved without cloning or dropping. `other` keeps its
+    /// capacity and becomes empty. This buffer is grown first if it does not
+    /// have room for the appended elements.
     ///
     /// # Panics
     ///
@@ -1484,16 +1469,13 @@ impl<T> RingBuf<T> {
 
     /// Ensures capacity for at least `additional` more elements.
     ///
-    /// May reserve more than requested (growth doubles the capacity). Does
-    /// nothing if the capacity is already sufficient, and is a no-op for
-    /// zero-sized element types.
+    /// May reserve more than requested. Does nothing if the capacity is already
+    /// sufficient, and is a no-op for zero-sized element types.
     ///
     /// # Panics
     ///
-    /// Panics if the request overflows the maximum supported capacity, if the
-    /// element alignment exceeds the platform granularity, or if the operating
-    /// system refuses the new mapping. The previous contents and capacity are
-    /// preserved on failure.
+    /// Panics if the request cannot be satisfied. The previous contents and
+    /// capacity are preserved on failure.
     pub fn reserve(&mut self, additional: usize) {
         if let Err(err) = self.try_reserve(additional) {
             panic!("{err}");
@@ -1511,10 +1493,8 @@ impl<T> RingBuf<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`TryReserveError`] if the requested capacity overflows the
-    /// maximum supported capacity, if the element alignment exceeds the
-    /// platform granularity, or if the operating system cannot provide the new
-    /// mapping.
+    /// Returns [`TryReserveError`] if the requested capacity cannot be
+    /// provided. The previous contents and capacity are unchanged on failure.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
         let result = self.try_reserve_impl(additional, false);
         #[cfg(debug_assertions)]
@@ -1525,15 +1505,13 @@ impl<T> RingBuf<T> {
     /// Ensures capacity for at least `additional` more elements, asking for the
     /// minimum capacity required.
     ///
-    /// Byte-capacity rounding may still make the resulting capacity larger than
-    /// `len + additional`. It is a no-op for zero-sized element types.
+    /// The resulting capacity may still be larger than `len + additional`. It
+    /// is a no-op for zero-sized element types.
     ///
     /// # Panics
     ///
-    /// Panics if the request overflows the maximum supported capacity, if the
-    /// element alignment exceeds the platform granularity, or if the operating
-    /// system refuses the new mapping. The previous contents and capacity are
-    /// preserved on failure.
+    /// Panics if the request cannot be satisfied. The previous contents and
+    /// capacity are preserved on failure.
     pub fn reserve_exact(&mut self, additional: usize) {
         if let Err(err) = self.try_reserve_exact(additional) {
             panic!("{err}");
@@ -1545,16 +1523,14 @@ impl<T> RingBuf<T> {
     /// Ensures capacity for at least `additional` more elements, asking for the
     /// minimum capacity required and returning an error instead of panicking.
     ///
-    /// Byte-capacity rounding may still make the resulting capacity larger than
-    /// `len + additional`. It is a no-op for zero-sized element types. On
-    /// failure the previous contents and capacity are unchanged.
+    /// The resulting capacity may still be larger than `len + additional`. It
+    /// is a no-op for zero-sized element types. On failure the previous
+    /// contents and capacity are unchanged.
     ///
     /// # Errors
     ///
-    /// Returns [`TryReserveError`] if the requested capacity overflows the
-    /// maximum supported capacity, if the element alignment exceeds the
-    /// platform granularity, or if the operating system cannot provide the new
-    /// mapping.
+    /// Returns [`TryReserveError`] if the requested capacity cannot be
+    /// provided.
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
         let result = self.try_reserve_impl(additional, true);
         #[cfg(debug_assertions)]
@@ -1562,14 +1538,12 @@ impl<T> RingBuf<T> {
         result
     }
 
-    /// Shrinks the capacity to at least `max(len, min_capacity)`, rounded up to
-    /// a valid element capacity.
+    /// Shrinks the capacity to at least `max(len, min_capacity)`.
     ///
     /// Shrinking is best effort: if the buffer is already at or below the
-    /// requested bound, if rounding would not reduce the mapping, or if the
-    /// operating system refuses the new mapping, the current capacity is kept
-    /// and the contents are unchanged. It is a no-op for zero-sized element
-    /// types.
+    /// requested bound, or if the allocation cannot be made smaller, the
+    /// current capacity is kept and the contents are unchanged. It is a no-op
+    /// for zero-sized element types.
     pub fn shrink_to(&mut self, min_capacity: usize) {
         let _ = self.try_shrink_to(min_capacity);
         #[cfg(debug_assertions)]
@@ -1588,42 +1562,18 @@ impl<T> RingBuf<T> {
     /// Converts every readable element with `f`, returning a buffer of the new
     /// element type.
     ///
-    /// Elements are visited and stored in logical order. `map` chooses one of
-    /// three strategies:
+    /// Elements are visited and stored in logical order. The result has
+    /// capacity for at least [`len`](Self::len) elements, and the conversion
+    /// may allocate.
     ///
-    /// 1. **Same-size reuse.** If `T` and `U` have the same size and either the
-    ///    buffer has zero capacity, `T` is zero-sized, or `U` is no more
-    ///    aligned than the platform granularity, the mapping is reused in
-    ///    place. (A zero-capacity or zero-sized mapping has no mapped base
-    ///    address whose alignment could matter.) Capacity, start index, and
-    ///    length are preserved and no allocation happens.
-    /// 2. **Relocation.** If the mirror period `capacity() * size_of::<T>()` is
-    ///    a non-zero multiple of `size_of::<U>()`, the elements fit in the
-    ///    resulting capacity `period / size_of::<U>()`, and `U`'s alignment is
-    ///    supported, the same mapping is reused and the elements are relocated
-    ///    in place. The returned buffer has capacity `period / size_of::<U>()`
-    ///    and starts at index zero; its length is unchanged.
-    /// 3. **Allocation fallback.** Otherwise a fresh buffer with capacity for
-    ///    `len()` elements is allocated, and the mapped values are pushed into
-    ///    it in logical order.
-    ///
-    /// A zero-sized source or destination never allocates *for the zero-sized
-    /// side*: a conversion between two zero-sized types only changes the
-    /// element count, while a zero-sized/non-zero-sized transition uses the
-    /// fallback, which allocates only for the non-zero-sized destination. In
-    /// particular, a zero-sized source mapped to a non-zero-sized `U` does
-    /// allocate a destination buffer; a zero-sized `U` never does.
-    ///
-    /// If `f` panics, the converted and unconverted elements are dropped
-    /// exactly once and the backing mapping is released. If a destructor also
-    /// panics while cleaning up, the remaining elements may leak, as they do
-    /// during a panicking `Vec` drop.
+    /// If `f` panics, the elements converted before the panic and the
+    /// unconverted source elements are dropped. If a destructor also panics
+    /// during cleanup, the remaining elements may leak, as during a panicking
+    /// `Vec` drop.
     ///
     /// # Panics
     ///
-    /// Panics if the fallback allocation fails, for example when
-    /// `align_of::<U>()` exceeds the platform granularity and at least one
-    /// element must be stored. A panic in `f` also propagates.
+    /// Panics if the destination cannot be allocated, or if `f` panics.
     ///
     /// # Examples
     ///
@@ -2331,8 +2281,8 @@ impl<T> Default for RingBuf<T> {
 impl<T: Clone> Clone for RingBuf<T> {
     /// Clones the readable elements into a new buffer in logical order.
     ///
-    /// The clone has capacity for at least [`len`](RingBuf::len) elements; it
-    /// does not preserve spare capacity beyond what that allocation rounds to.
+    /// The clone contains the same elements; its capacity may differ from the
+    /// source.
     ///
     /// # Panics
     ///
@@ -2383,8 +2333,7 @@ impl<T> DerefMut for RingBuf<T> {
 impl<T> Extend<T> for RingBuf<T> {
     /// Appends every element yielded by `iter` to the back of the buffer.
     ///
-    /// The lower size hint is reserved up front; the buffer grows as needed
-    /// while the iterator is consumed.
+    /// The buffer grows as needed while the iterator is consumed.
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
@@ -2398,8 +2347,7 @@ impl<T> Extend<T> for RingBuf<T> {
 impl<'a, T: Copy> Extend<&'a T> for RingBuf<T> {
     /// Copies every element referenced by `iter` to the back of the buffer.
     ///
-    /// The lower size hint is reserved up front; the buffer grows as needed
-    /// while the iterator is consumed.
+    /// The buffer grows as needed while the iterator is consumed.
     fn extend<I: IntoIterator<Item = &'a T>>(&mut self, iter: I) {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
@@ -2413,8 +2361,7 @@ impl<'a, T: Copy> Extend<&'a T> for RingBuf<T> {
 impl<T> FromIterator<T> for RingBuf<T> {
     /// Collects the elements of `iter` into a buffer in logical order.
     ///
-    /// Capacity for the lower size hint is allocated up front; the buffer grows
-    /// as needed while the iterator is consumed.
+    /// The buffer grows as needed while the iterator is consumed.
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
