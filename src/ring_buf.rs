@@ -1048,6 +1048,60 @@ impl<T> RingBuf<T> {
         tail
     }
 
+    /// Splits the buffer in two at `at`, returning the head `0..at`.
+    ///
+    /// `self` keeps the elements `at..len` in the same order; the returned
+    /// buffer holds `0..at` and has capacity for at least `at` elements. The
+    /// head is moved bitwise, so no element is cloned or dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `at > len`, or if allocating the new buffer fails (see
+    /// [`with_capacity`](Self::with_capacity)). The allocation happens before
+    /// any element is moved, so a failed allocation leaves the buffer unchanged.
+    pub fn split_off_front(&mut self, at: usize) -> Self {
+        assert!(
+            at <= self.len,
+            "cannot split off the front at {at} from a buffer of length {}",
+            self.len
+        );
+        let head_len = at;
+        let mut head = Self::with_capacity(head_len);
+        if head_len != 0 && Self::SIZE != 0 {
+            // SAFETY: `at <= len` and `start < cap` put the source span
+            // `start .. start + head_len` inside the live mirrored mapping,
+            // where every element is initialized. `head` owns a distinct
+            // reservation with capacity at least `head_len`, and its base
+            // starts a writable span of `head_len` elements. The reservations
+            // cannot overlap, so `copy_nonoverlapping` is correct; ownership
+            // moves bitwise and no destructor runs. The `Self::SIZE == 0`
+            // branch above avoids any pointer arithmetic for zero-sized types.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    self.mapping.as_ptr().add(self.start),
+                    head.mapping.as_ptr(),
+                    head_len,
+                );
+            }
+            let cap = self.mapping.len();
+            let mut new_start = self.start + head_len;
+            if new_start >= cap {
+                new_start -= cap;
+            }
+            self.start = new_start;
+        }
+        self.len -= head_len;
+        if self.len == 0 {
+            self.start = 0;
+        }
+        head.len = head_len;
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+        #[cfg(debug_assertions)]
+        head.debug_assert_invariants();
+        head
+    }
+
     /// Moves every element of `other` to the back of this buffer.
     ///
     /// The elements are moved bitwise, without cloning or dropping. `other`

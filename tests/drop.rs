@@ -292,3 +292,19 @@ fn prepend_moves_without_dropping() {
     drop(b);
     assert_eq!(n.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn split_off_front_moves_without_dropping() {
+    let n = counter();
+    let mut b = RingBuf::new();
+    for i in 0..6 {
+        b.push_back(D(i, n.clone()));
+    }
+    let head = b.split_off_front(2);
+    assert_eq!((head.len(), b.len()), (2, 4));
+    assert_eq!(n.load(Ordering::SeqCst), 0);
+    drop(head);
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+    drop(b);
+    assert_eq!(n.load(Ordering::SeqCst), 6);
+}

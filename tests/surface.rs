@@ -303,3 +303,49 @@ fn prepend_handles_a_wrapped_receiver_and_source() {
     b.prepend(&mut other);
     assert_eq!(b.as_slice(), &expected[..]);
 }
+
+#[test]
+fn split_off_front_returns_the_prefix_and_keeps_the_tail() {
+    let mut b = RingBuf::new();
+    b.extend_from_slice(&[0u8, 1, 2, 3, 4]);
+    let head = b.split_off_front(2);
+    assert_eq!(head.as_slice(), &[0, 1]);
+    assert_eq!(b.as_slice(), &[2, 3, 4]);
+    assert!(head.capacity() >= head.len());
+}
+
+#[test]
+fn split_off_front_handles_empty_and_full_splits() {
+    let mut b = RingBuf::new();
+    b.extend_from_slice(&[1u8, 2, 3]);
+    let empty = b.split_off_front(0);
+    assert!(empty.is_empty());
+    assert_eq!(b.as_slice(), &[1, 2, 3]);
+
+    let all = b.split_off_front(3);
+    assert_eq!(all.as_slice(), &[1, 2, 3]);
+    assert!(b.is_empty());
+}
+
+#[test]
+fn split_off_front_handles_a_wrapped_buffer() {
+    let g = RingBuf::<u8>::capacity_granularity();
+    let mut b = RingBuf::<u8>::with_capacity(2 * g);
+    let cap = b.capacity();
+    b.extend_from_slice(&vec![5u8; cap]);
+    b.drain(..cap / 2).for_each(drop);
+    b.push_back(6);
+    let expected: Vec<u8> = b.as_slice().to_vec();
+    let head = b.split_off_front(3);
+    assert_eq!(head.as_slice(), &expected[..3]);
+    assert_eq!(b.as_slice(), &expected[3..]);
+}
+
+#[test]
+fn split_off_front_past_len_panics_without_mutating() {
+    let mut b = RingBuf::new();
+    b.extend_from_slice(&[1u8, 2, 3]);
+    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.split_off_front(4)));
+    assert!(got.is_err());
+    assert_eq!(b.as_slice(), &[1, 2, 3]);
+}

@@ -159,3 +159,15 @@ fn zst_prepend_updates_counts() {
     drop(b);
     assert_eq!(drops(), 5);
 }
+
+#[test]
+fn zst_split_off_front_updates_counts() {
+    let mut b = RingBuf::<Zst>::new();
+    // SAFETY: `5` is at most `usize::MAX`, and `Zst` is inhabited.
+    unsafe { b.set_len(5) };
+    let head = b.split_off_front(2);
+    assert_eq!((head.len(), b.len()), (2, 3));
+    drop(head);
+    drop(b);
+    assert_eq!(drops(), 5);
+}
