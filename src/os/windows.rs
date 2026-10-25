@@ -25,7 +25,6 @@ use windows_sys::Win32::System::Memory::{
     PAGE_READWRITE, UnmapViewOfFileEx, VirtualFree,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 use crate::error::AllocError;
 
@@ -152,16 +151,6 @@ pub(crate) fn granularity() -> Result<usize, AllocError> {
         Ok(_) => Ok(granularity),
         Err(existing) => Ok(existing),
     }
-}
-
-/// Returns the current process id.
-///
-/// [`crate::mapping::Mapping`] records and checks the pid only in debug
-/// builds, so release builds never call it, hence the `dead_code` allowance.
-#[allow(dead_code)]
-pub(crate) fn current_pid() -> u32 {
-    // SAFETY: `GetCurrentProcessId` has no preconditions.
-    unsafe { GetCurrentProcessId() }
 }
 
 /// Returns the calling thread's last Win32 error as an [`AllocError`].

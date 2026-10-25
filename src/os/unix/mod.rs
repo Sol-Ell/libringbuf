@@ -81,9 +81,8 @@ pub(crate) fn granularity() -> Result<usize, AllocError> {
 
 /// Returns the current process id.
 ///
-/// [`crate::mapping::Mapping`] records and checks the pid only in debug builds;
-/// the macOS/BSD `shm` backing object also mixes it into the shared-memory name
-/// in every build. Linux release builds never call it, hence the `dead_code`
+/// The macOS/BSD `shm` backing object mixes it into the shared-memory name. The
+/// Linux/Android `memfd` backend does not use it, hence the `dead_code`
 /// allowance.
 #[allow(dead_code)]
 pub(crate) fn current_pid() -> u32 {

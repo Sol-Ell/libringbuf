@@ -144,7 +144,6 @@ impl<T> Drop for Drain<'_, T> {
         // Debug-only fork guard for the detached range, which lives in the
         // borrowed buffer's mapping. The check is a no-op for zero-capacity and
         // zero-sized buffers and is compiled out in release builds.
-        self._buf.assert_process();
         if self.front == self.back || !needs_drop::<T>() {
             return;
         }

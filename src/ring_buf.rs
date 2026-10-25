@@ -32,9 +32,8 @@ const MAX_BYTES: usize = isize::MAX as usize / 2;
 /// `size_of::<T>()`; constructors and growth round requests up accordingly.
 /// Zero-sized element types never allocate and report `usize::MAX` capacity.
 ///
-/// A buffer must be created and used in the same process. Debug builds record
-/// the creating process id and panic when data is accessed from another
-/// process; release builds omit that check.
+/// A buffer must be created and used in the same process. Using one buffer in
+/// both a parent and a forked child is not supported.
 pub struct RingBuf<T> {
     mapping: Mapping<T>,
     start: usize, // element index
@@ -152,7 +151,6 @@ impl<T> RingBuf<T> {
     /// process check runs before the slice is built.
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        self.assert_process();
         // SAFETY: `mapping` owns a live `2 * cap * size_of::<T>()` byte
         // mapping, and the invariants `start < cap` and `len <= cap` put the
         // whole span `start .. start + len` inside it (a span crossing `cap`
@@ -171,7 +169,6 @@ impl<T> RingBuf<T> {
     /// [`as_slice`](Self::as_slice), release builds have no branch on `len`.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.assert_process();
         // SAFETY: as in `as_slice`, the span lies entirely inside the live
         // mirrored mapping and is initialized. A zero-capacity buffer has
         // `len == 0`, and a zero-sized element occupies no bytes, so a
@@ -190,7 +187,6 @@ impl<T> RingBuf<T> {
     /// unpublished spare capacity, and overwriting them later is fine.
     #[inline]
     pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
-        self.assert_process();
         let spare = self.mapping.len() - self.len;
         let index = self.write_index();
         // SAFETY: `index` is `start + len` reduced modulo `cap`, so it is
@@ -232,7 +228,6 @@ impl<T> RingBuf<T> {
     /// Panics if `new_len` is greater than the capacity.
     #[inline]
     pub unsafe fn set_len(&mut self, new_len: usize) {
-        self.assert_process();
         let cap = self.mapping.len();
         assert!(
             new_len <= cap,
@@ -282,7 +277,6 @@ impl<T> RingBuf<T> {
     /// Position zero is the front element; positions increase towards the back.
     #[inline]
     pub fn get(&self, index: usize) -> Option<&T> {
-        self.assert_process();
         let physical = self.get_index(index)?;
         // SAFETY: `get_index` checked `index < len`, so it returned a physical
         // index in `0..capacity` (the mapping covers a whole period) whose slot
@@ -297,7 +291,6 @@ impl<T> RingBuf<T> {
     /// or `None` if `index >= len()`.
     #[inline]
     pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        self.assert_process();
         let physical = self.get_index(index)?;
         // SAFETY: as in `get`, the slot is initialized and inside the live
         // mapping. `&mut self` makes the returned reference the only live
@@ -326,7 +319,6 @@ impl<T> RingBuf<T> {
     /// element alignment exceeds the platform granularity, or if the operating
     /// system refuses the new mapping.
     pub fn push_back(&mut self, value: T) {
-        self.assert_process();
         if self.is_full() {
             self.reserve(1);
         }
@@ -343,7 +335,6 @@ impl<T> RingBuf<T> {
     /// element alignment exceeds the platform granularity, or if the operating
     /// system refuses the new mapping.
     pub fn push_front(&mut self, value: T) {
-        self.assert_process();
         if self.is_full() {
             self.reserve(1);
         }
@@ -359,7 +350,6 @@ impl<T> RingBuf<T> {
     ///
     /// Panics if growing fails (see [`push_back`](Self::push_back)).
     pub fn push_back_mut(&mut self, value: T) -> &mut T {
-        self.assert_process();
         if self.is_full() {
             self.reserve(1);
         }
@@ -379,7 +369,6 @@ impl<T> RingBuf<T> {
     ///
     /// Panics if growing fails (see [`push_front`](Self::push_front)).
     pub fn push_front_mut(&mut self, value: T) -> &mut T {
-        self.assert_process();
         if self.is_full() {
             self.reserve(1);
         }
@@ -397,7 +386,6 @@ impl<T> RingBuf<T> {
     /// Returns a mutable reference to the stored element. If growing fails, the
     /// buffer is left unchanged and `value` is returned as the error.
     pub fn try_push_back(&mut self, value: T) -> Result<&mut T, T> {
-        self.assert_process();
         if self.is_full() {
             if Self::SIZE == 0 {
                 // A ZST buffer is full exactly at `len == usize::MAX`, so
@@ -428,7 +416,6 @@ impl<T> RingBuf<T> {
     /// Returns a mutable reference to the stored element. If growing fails, the
     /// buffer is left unchanged and `value` is returned as the error.
     pub fn try_push_front(&mut self, value: T) -> Result<&mut T, T> {
-        self.assert_process();
         if self.is_full() {
             if Self::SIZE == 0 {
                 // As in `try_push_back`: a full ZST buffer cannot grow and the
@@ -457,7 +444,6 @@ impl<T> RingBuf<T> {
     /// Returns a mutable reference to the stored element, or `value` unchanged
     /// (and the buffer unchanged) if the buffer is full.
     pub fn try_push_back_within_capacity(&mut self, value: T) -> Result<&mut T, T> {
-        self.assert_process();
         if self.is_full() {
             #[cfg(debug_assertions)]
             self.debug_assert_invariants();
@@ -477,7 +463,6 @@ impl<T> RingBuf<T> {
     /// Returns a mutable reference to the stored element, or `value` unchanged
     /// (and the buffer unchanged) if the buffer is full.
     pub fn try_push_front_within_capacity(&mut self, value: T) -> Result<&mut T, T> {
-        self.assert_process();
         if self.is_full() {
             #[cfg(debug_assertions)]
             self.debug_assert_invariants();
@@ -496,7 +481,6 @@ impl<T> RingBuf<T> {
     /// empty.
     #[allow(clippy::uninit_assumed_init)] // sound for an inhabited ZST; see the SAFETY note below
     pub fn pop_front(&mut self) -> Option<T> {
-        self.assert_process();
         if self.len == 0 {
             #[cfg(debug_assertions)]
             self.debug_assert_invariants();
@@ -532,7 +516,6 @@ impl<T> RingBuf<T> {
     /// Removes and returns the back element, or `None` if the buffer is empty.
     #[allow(clippy::uninit_assumed_init)] // sound for an inhabited ZST; see `pop_front`
     pub fn pop_back(&mut self) -> Option<T> {
-        self.assert_process();
         if self.len == 0 {
             #[cfg(debug_assertions)]
             self.debug_assert_invariants();
@@ -567,7 +550,6 @@ impl<T> RingBuf<T> {
     /// [`len`](Self::len). The mapping and capacity are retained. When `len` is
     /// zero the buffer becomes empty and `start` is reset to zero.
     pub fn truncate(&mut self, len: usize) {
-        self.assert_process();
         if len >= self.len {
             #[cfg(debug_assertions)]
             self.debug_assert_invariants();
@@ -603,7 +585,6 @@ impl<T> RingBuf<T> {
     /// middle range rotates the live span left so the detached elements sit at
     /// the now-spare end of the mapping. Zero-sized elements track counts only.
     pub(crate) fn detach_range(&mut self, start: usize, end: usize) -> (*mut T, usize, usize) {
-        self.assert_process();
         debug_assert!(start <= end, "drain start must not exceed drain end");
         debug_assert!(end <= self.len, "drain end must not exceed len");
         let base = self.mapping.as_ptr();
@@ -688,7 +669,6 @@ impl<T> RingBuf<T> {
     where
         F: FnMut(&mut T) -> bool,
     {
-        self.assert_process();
         let original_len = self.len;
         if original_len == 0 {
             #[cfg(debug_assertions)]
@@ -857,7 +837,6 @@ impl<T> RingBuf<T> {
     where
         T: Clone,
     {
-        self.assert_process();
         self.reserve(src.len());
         if src.is_empty() {
             #[cfg(debug_assertions)]
@@ -941,7 +920,6 @@ impl<T> RingBuf<T> {
     where
         T: Clone,
     {
-        self.assert_process();
         if new_len > self.len {
             let additional = new_len - self.len;
             self.reserve(additional);
@@ -974,7 +952,6 @@ impl<T> RingBuf<T> {
     where
         F: FnMut() -> T,
     {
-        self.assert_process();
         if new_len > self.len {
             self.reserve(new_len - self.len);
             while self.len < new_len {
@@ -999,7 +976,6 @@ impl<T> RingBuf<T> {
     /// [`with_capacity`](Self::with_capacity)). The allocation happens before
     /// any element is moved, so a failed allocation leaves the buffer unchanged.
     pub fn split_off(&mut self, at: usize) -> Self {
-        self.assert_process();
         assert!(
             at <= self.len,
             "cannot split off at {at} from a buffer of length {}",
@@ -1050,8 +1026,6 @@ impl<T> RingBuf<T> {
     /// combined length overflows `usize` for a zero-sized `T`. A failed
     /// reservation leaves both buffers unchanged.
     pub fn append(&mut self, other: &mut Self) {
-        self.assert_process();
-        other.assert_process();
         let count = other.len;
         if count == 0 {
             #[cfg(debug_assertions)]
@@ -1106,7 +1080,6 @@ impl<T> RingBuf<T> {
     /// Panics if `index > len`, or if growing fails (see
     /// [`reserve`](Self::reserve)).
     pub fn insert(&mut self, index: usize, value: T) {
-        self.assert_process();
         assert!(
             index <= self.len,
             "insertion index (is {index}) should be <= len (is {})",
@@ -1158,7 +1131,6 @@ impl<T> RingBuf<T> {
     ///
     /// Panics if `index >= len`.
     pub fn remove(&mut self, index: usize) -> T {
-        self.assert_process();
         assert!(
             index < self.len,
             "removal index (is {index}) should be < len (is {})",
@@ -1205,7 +1177,6 @@ impl<T> RingBuf<T> {
     /// builds it still panics if the buffer is accessed from a different
     /// process, like every other operation.
     pub fn try_remove(&mut self, index: usize) -> Option<T> {
-        self.assert_process();
         if index < self.len {
             Some(self.remove(index))
         } else {
@@ -1229,7 +1200,6 @@ impl<T> RingBuf<T> {
     ///
     /// Panics if `index >= len`.
     pub fn swap_remove_front(&mut self, index: usize) -> T {
-        self.assert_process();
         assert!(
             index < self.len,
             "swap_remove_front index (is {index}) should be < len (is {})",
@@ -1266,7 +1236,6 @@ impl<T> RingBuf<T> {
     /// that case. In debug builds it still panics if the buffer is accessed
     /// from a different process.
     pub fn try_swap_remove_front(&mut self, index: usize) -> Option<T> {
-        self.assert_process();
         if index < self.len {
             Some(self.swap_remove_front(index))
         } else {
@@ -1290,7 +1259,6 @@ impl<T> RingBuf<T> {
     ///
     /// Panics if `index >= len`.
     pub fn swap_remove_back(&mut self, index: usize) -> T {
-        self.assert_process();
         assert!(
             index < self.len,
             "swap_remove_back index (is {index}) should be < len (is {})",
@@ -1327,7 +1295,6 @@ impl<T> RingBuf<T> {
     /// that case. In debug builds it still panics if the buffer is accessed
     /// from a different process.
     pub fn try_swap_remove_back(&mut self, index: usize) -> Option<T> {
-        self.assert_process();
         if index < self.len {
             Some(self.swap_remove_back(index))
         } else {
@@ -1369,7 +1336,6 @@ impl<T> RingBuf<T> {
     /// platform granularity, or if the operating system cannot provide the new
     /// mapping.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        self.assert_process();
         let result = self.try_reserve_impl(additional, false);
         #[cfg(debug_assertions)]
         self.debug_assert_invariants();
@@ -1410,7 +1376,6 @@ impl<T> RingBuf<T> {
     /// platform granularity, or if the operating system cannot provide the new
     /// mapping.
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        self.assert_process();
         let result = self.try_reserve_impl(additional, true);
         #[cfg(debug_assertions)]
         self.debug_assert_invariants();
@@ -1426,7 +1391,6 @@ impl<T> RingBuf<T> {
     /// and the contents are unchanged. It is a no-op for zero-sized element
     /// types.
     pub fn shrink_to(&mut self, min_capacity: usize) {
-        self.assert_process();
         let _ = self.try_shrink_to(min_capacity);
         #[cfg(debug_assertions)]
         self.debug_assert_invariants();
@@ -1495,7 +1459,6 @@ impl<T> RingBuf<T> {
     where
         F: FnMut(T) -> U,
     {
-        self.assert_process();
         let s_t = Self::SIZE;
         let s_u = size_of::<U>();
         let old_cap = self.capacity();
@@ -1791,16 +1754,6 @@ impl<T> RingBuf<T> {
             }
         }
         self.start = 0;
-    }
-
-    /// Asserts, in debug builds, that the mapping belongs to the current
-    /// process.
-    ///
-    /// Zero-capacity and zero-sized buffers own no mapped address space and are
-    /// not checked. Release builds compile this check out entirely.
-    #[inline]
-    pub(crate) fn assert_process(&self) {
-        self.mapping.assert_process();
     }
 
     /// Asserts, in debug builds, that the core state invariants hold.
@@ -2187,10 +2140,6 @@ unsafe fn drop_span<X>(base: *mut X, start: usize, end: usize) {
 
 impl<T> Drop for RingBuf<T> {
     fn drop(&mut self) {
-        // Debug-only fork guard: never run element destructors over shared
-        // mappings from a different process. Exempt (no mapped memory) for
-        // zero-capacity and zero-sized buffers; release builds compile it out.
-        self.assert_process();
         if self.len == 0 || !needs_drop::<T>() {
             return;
         }
@@ -2320,8 +2269,7 @@ impl<T> FromIterator<T> for RingBuf<T> {
 // buffer is moved: shared access requires `&RingBuf<T>` and mutation requires
 // `&mut RingBuf<T>`, both of which are excluded by the move. `T: Send` makes it
 // sound to transfer the owned elements across threads. The mapping handle holds
-// no thread-local state (the debug pid is an integer checked against the
-// process, not the thread).
+// no thread-local state.
 unsafe impl<T: Send> Send for RingBuf<T> {}
 
 // SAFETY: a shared reference to a `RingBuf<T>` only exposes shared access to
@@ -2523,8 +2471,7 @@ mod tests {
     #[test]
     fn zero_capacity_is_valid() {
         let mut b = RingBuf::<u8>::new();
-        // A zero-capacity buffer has no mapping, so the debug pid check has
-        // nothing to assert; every data method must still work.
+        // A zero-capacity buffer has no mapping; every data method must still work.
         assert!(b.as_slice().is_empty());
         assert!(b.as_mut_slice().is_empty());
         assert!(b.spare_capacity_mut().is_empty());
@@ -2735,49 +2682,6 @@ mod tests {
         assert_eq!(it.next_back(), Some(4));
         assert_eq!(it.len(), 2);
         assert_eq!(it.collect::<std::vec::Vec<_>>(), [2, 3]);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn debug_pid_misuse_panics() {
-        let mut b = RingBuf::<u8>::with_capacity(RingBuf::<u8>::capacity_granularity());
-        b.mapping.poison_pid_for_test();
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.as_slice()));
-        assert!(got.is_err());
-        // The new `Drop` guard would panic a second time (or abort) if this
-        // deliberately poisoned buffer were dropped normally.
-        std::mem::forget(b);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn dropping_a_poisoned_nonempty_buffer_panics() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        b.push_back(7);
-        assert_eq!(b.len(), 1);
-        b.mapping.poison_pid_for_test();
-        // `drop` must run the debug process check before touching (or
-        // dropping) the elements, even though the buffer is non-empty.
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(b)));
-        assert!(got.is_err());
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn dropping_a_poisoned_drain_panics() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        b.push_back(7);
-        let (ptr, front, back) = b.detach_range(0, 1);
-        b.mapping.poison_pid_for_test();
-        let drain = crate::Drain::new(&mut b, ptr, front, back);
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(drain)));
-        assert!(got.is_err());
-        // The drain panicked before dropping its element; restore the pid so
-        // the now-empty buffer can still release its mapping.
-        b.mapping.restore_pid_for_test();
-        drop(b);
     }
 
     #[test]

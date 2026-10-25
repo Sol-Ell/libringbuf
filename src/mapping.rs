@@ -22,8 +22,6 @@ use crate::os::{map, unmap};
 pub(crate) struct Mapping<T> {
     base: NonNull<T>,
     cap: usize, // elements
-    #[cfg(debug_assertions)]
-    pid: u32,
 }
 
 impl<T> Mapping<T> {
@@ -37,8 +35,6 @@ impl<T> Mapping<T> {
         Self {
             base: NonNull::dangling(),
             cap,
-            #[cfg(debug_assertions)]
-            pid: crate::os::current_pid(),
         }
     }
 
@@ -59,8 +55,6 @@ impl<T> Mapping<T> {
         Ok(Self {
             base: base.cast(),
             cap,
-            #[cfg(debug_assertions)]
-            pid: crate::os::current_pid(),
         })
     }
 
@@ -80,33 +74,14 @@ impl<T> Mapping<T> {
         self.cap
     }
 
-    /// Asserts, in debug builds, that this mapping belongs to the current
-    /// process.
-    ///
-    /// Zero-capacity and zero-sized buffers own no mapped address space and are
-    /// therefore exempt. Release builds compile the check (and its field) out.
-    #[inline]
-    pub(crate) fn assert_process(&self) {
-        #[cfg(debug_assertions)]
-        {
-            if self.cap == 0 || size_of::<T>() == 0 {
-                return;
-            }
-            assert!(
-                self.pid == crate::os::current_pid(),
-                "RingBuf memory is being used in a different process; buffers are not fork-safe. Create the buffer after fork."
-            );
-        }
-    }
-
     /// Reinterprets this mapping as a reservation of `cap` `U` elements.
     ///
-    /// The reservation itself is unchanged: the byte length, the recorded
-    /// process id, and (for non-zero-sized types) the base address are kept, so
-    /// dropping the returned mapping releases exactly the same memory. For
-    /// non-zero-sized `T` and `U` this requires `cap * size_of::<U>()` to equal
-    /// `self.cap * size_of::<T>()`; zero-capacity and zero-sized mappings use a
-    /// dangling, properly aligned pointer instead.
+    /// The reservation itself is unchanged: the byte length and (for
+    /// non-zero-sized types) the base address are kept, so dropping the returned
+    /// mapping releases exactly the same memory. For non-zero-sized `T` and `U`
+    /// this requires `cap * size_of::<U>()` to equal `self.cap * size_of::<T>()`;
+    /// zero-capacity and zero-sized mappings use a dangling, properly aligned
+    /// pointer instead.
     ///
     /// A cast cannot change zero-sizedness: the two types must both be
     /// zero-sized or both be non-zero-sized. A zero-sized cast must also keep
@@ -149,22 +124,7 @@ impl<T> Mapping<T> {
         Mapping {
             base,
             cap,
-            #[cfg(debug_assertions)]
-            pid: this.pid,
         }
-    }
-
-    /// Corrupts the recorded pid so tests can exercise [`Self::assert_process`].
-    #[cfg(all(test, debug_assertions))]
-    pub(crate) fn poison_pid_for_test(&mut self) {
-        self.pid = crate::os::current_pid().wrapping_add(1);
-    }
-
-    /// Restores the recorded pid after [`Self::poison_pid_for_test`], so a test
-    /// can drop the mapping without triggering the debug assertion again.
-    #[cfg(all(test, debug_assertions))]
-    pub(crate) fn restore_pid_for_test(&mut self) {
-        self.pid = crate::os::current_pid();
     }
 }
 
@@ -265,23 +225,5 @@ mod tests {
     #[should_panic(expected = "must keep the element capacity")]
     fn cast_with_cap_rejects_a_zst_capacity_change() {
         let _ = Mapping::<Zst>::empty().cast_with_cap::<Zst>(0);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn pid_mismatch_panics() {
-        let mut m = Mapping::<u8>::new(granularity().unwrap()).unwrap();
-        m.poison_pid_for_test();
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.assert_process()));
-        assert!(got.is_err());
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn zst_mapping_is_exempt_from_the_pid_check() {
-        let mut m = Mapping::<Zst>::empty();
-        m.poison_pid_for_test();
-        // A poisoned pid must not matter because a ZST owns no mapping.
-        m.assert_process();
     }
 }
