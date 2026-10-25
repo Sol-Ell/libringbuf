@@ -73,6 +73,19 @@ assert_eq!(events.as_slice(), &[Event { id: 0, kind: 1 }, Event { id: 1, kind: 0
 The full surface, with examples, is in the generated rustdoc: run
 `cargo doc --open`.
 
+## Zeroize
+
+With the `zeroize` feature, `RingBuf<T: Zeroize>` implements
+`zeroize::Zeroize`. `zeroize()` zeroizes every readable element, drops it, and
+then overwrites the whole backing store with zeros, including spare capacity and
+bytes left by earlier pops or truncations. Afterwards `len()` is zero and
+capacity is retained; zero-sized buffers have no backing store to wipe.
+
+The wipe is best effort: memory from earlier reallocations, values moved out of
+the buffer, and data left by a panicking `Zeroize` or destructor may not be
+wiped. Add `zeroize` to your own dependencies to call the trait; use
+`zeroize::Zeroizing<RingBuf<T>>` when the wipe should run automatically on drop.
+
 ## Capacity, alignment, and ZSTs
 
 - Capacity is counted in elements. For `RingBuf<u8>` it is also the capacity in

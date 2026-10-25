@@ -109,8 +109,9 @@ The approach choices were made in conversation; this document records them:
 - **Granularity:** keep `capacity_granularity` as a `#[doc(hidden)]` public
   function so tests and benches keep working, but do not document it or its
   mechanics.
-- **`resize_front*`:** grow with `resize*` and then move only the new `k`-element
-  block to the front with one raw copy. This keeps the clone/generator order and
+- **`resize_front*`:** reserve room, then write the new `k`-element block
+  directly into the free slots immediately before the old front, with a
+  publish/drop guard for panic safety. This keeps the clone/generator order and
   the owned-value placement, and makes growth O(`k`) plus the usual reallocation
   cost instead of O(`len`).
 
@@ -182,16 +183,18 @@ Semantics and contracts:
   `truncate_front(new_len)`. Growth costs O(`k`) element moves when the existing
   capacity suffices, plus the usual reallocation cost when the buffer must grow;
   zero-sized elements are counted without element moves. It panics if growth or
-  a clone fails. If a clone panics, some new elements may remain at the back and
-  the buffer remains valid; no particular partial placement is promised.
+  a clone fails. If a clone panics, the buffer remains valid; for a
+  non-zero-sized `T`, the new elements created so far are dropped and the
+  original elements remain. For a zero-sized `T`, some new elements may remain.
 - **`resize_front_with(new_len, f)`** grows or shrinks at the front. When
   growing, `f` is called once per new element in front-to-back order and the
   results appear at the front in that order. When shrinking, it behaves as
   `truncate_front(new_len)`. Growth costs O(`k`) element moves when the existing
   capacity suffices, plus the usual reallocation cost when the buffer must grow;
   zero-sized elements are counted without element moves. It panics if growth or
-  `f` fails. If `f` panics, some new elements may remain at the back and the
-  buffer remains valid; no particular partial placement is promised.
+  `f` fails. If `f` panics, the buffer remains valid; for a non-zero-sized `T`,
+  the new elements created so far are dropped and the original elements remain.
+  For a zero-sized `T`, some new elements may remain.
 
 No new `try_*` variants are added. `prepend`, `prepend_from_slice`,
 `split_off_front`, `resize_front`, and `resize_front_with` panic on allocation
@@ -326,10 +329,11 @@ performance or ownership regression:
 New safe implementations are preferred for the partner methods:
 `truncate_front` uses the existing `drain(..n)` and drops the iterator;
 `prepend` moves elements with `pop_back`/`push_front`; `prepend_from_slice`
-clones and prepends; `resize_front*` reuse `resize*` to append the new block,
-then move only that `k`-element block to the front with one `ptr::copy` and skip
-that final move for zero-sized `T`. `split_off_front` mirrors `split_off`'s
-allocation-first raw move because generic `T` has no safe move primitive.
+clones and prepends; `resize_front*` reserve room and write the new elements
+directly into the free slots before the old front, with a drop guard that
+removes the written prefix if the clone or generator panics, and skip the writes
+for zero-sized `T`. `split_off_front` mirrors `split_off`'s allocation-first raw
+move because generic `T` has no safe move primitive.
 
 The unsafe-block count should fall by roughly nine blocks in the
 accessor/push helper set, not by replacing bulk moves with safe element swaps.
@@ -440,12 +444,15 @@ a performance experiment, not a correctness requirement.
 - Drop-accounting tests for `truncate_front`, `prepend`, `prepend_from_slice`,
   `split_off_front`, and `resize_front*`, including panicking clones and
   destructors.
+- A near-full wrapped `resize_front*` regression where the new block is larger
+  than the remaining spare capacity, plus a generator-panic drop-accounting
+  test.
 - Zeroize tests described in §9, behind `#[cfg(feature = "zeroize")]`.
 - Layout test: four words in all builds; delete pid tests.
 - Tests and benches keep using the hidden `capacity_granularity`; no page-size
   helper is introduced.
-- Panic-boundary tests for `resize_front*` assert that the buffer remains valid,
-  not where the partial new elements are.
+- Panic-boundary tests for `resize_front*` assert that the buffer remains valid
+  and, for non-zero-sized `T`, that the original elements are unchanged.
 - CI: add a `zeroize` feature test step, include `zeroize` in the MSRV feature
   check, and compile the cross-target checks with all features.
 - Run `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features
@@ -472,13 +479,18 @@ a performance experiment, not a correctness requirement.
 The independent builder review raised three points that were settled here rather
 than left open:
 
-- `resize_front*` growth uses `resize*` to append the new `k`-element block, then
-  one `ptr::copy` moves only that block to the front. Growth is O(`k`) when the
+- `resize_front*` growth reserves room and writes the new `k`-element block
+  directly into the free slots immediately before the old front, with a drop
+  guard that removes the written prefix on panic. Growth is O(`k`) when the
   existing capacity suffices, plus the usual reallocation cost when the buffer
-  must grow; zero-sized `T` skips the final copy. A panicking clone or generator
-  may leave some new elements at the back; the public contract promises a valid
-  buffer, not a placement, and the panic-boundary tests assert validity rather
-  than location.
+  must grow; zero-sized `T` counts only. A panicking clone or generator leaves
+  the buffer valid; for non-zero-sized `T`, the new elements are dropped and the
+  original elements remain.
+- The original design appended with `resize*` and moved the block with one
+  `ptr::copy`. Review found that the appended block's mirror alias can overlap
+  the destination when the buffer is near full, so `ptr::copy` could overwrite
+  unread source values (duplicate moves and double drops). The direct-front-write
+  design above replaces it; the near-full regression tests pin the fix.
 - `capacity_granularity` stays as `#[doc(hidden)] pub fn` so tests and benches
   keep using it, but it is not documented and not mentioned in the README.
 - The README remains the crate-level rustdoc

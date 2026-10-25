@@ -6,7 +6,8 @@
 //! capacity operations it exercises the inspection and manipulation surface:
 //! `front`/`back`/`get`, the iterators, `resize`/`resize_with`, the fallible
 //! pushes, `split_off`/`append`, `insert`/`remove`, the `swap_remove_*` pair,
-//! and partially consumed `drain` ranges in both directions.
+//! `truncate_front`, `prepend`, and partially consumed `drain` ranges in both
+//! directions.
 //!
 //! `every_reachable_start_len_boundary` walks the wrap boundary shapes
 //! (`len == 0`, `len == cap`, `start + len == cap`, `start + len > cap`) through

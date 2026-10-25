@@ -6,9 +6,9 @@
 //! operation. It covers push/pop at both ends, `insert`/`remove`,
 //! `swap_remove_front`/`swap_remove_back`, `drain`, `retain`,
 //! `resize`/`resize_with`, `split_off`/`append`, `reserve`/`shrink`,
-//! `truncate`/`clear`, `extend_from_slice`, `spare_capacity_mut` + `set_len`,
-//! and a forced wrap cycle. A deterministic companion test pins `retain` on a
-//! wrapped ring.
+//! `truncate`/`truncate_front`/`clear`, `prepend`, `extend_from_slice`,
+//! `spare_capacity_mut` + `set_len`, and a forced wrap cycle. A deterministic
+//! companion test pins `retain` on a wrapped ring.
 //!
 //! The byte model in `tests/model.rs` stays separate so the `u8` coverage keeps
 //! its own operation mix.

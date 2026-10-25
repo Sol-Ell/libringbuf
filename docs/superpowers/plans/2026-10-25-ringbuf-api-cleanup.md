@@ -710,42 +710,45 @@ Run: `cargo test --locked --test surface --test traits --test zst`
 
 Expected: FAIL to compile with "no method named `resize_front`".
 
-- [ ] **Step 3: Implement `resize_front`**
+- [ ] **Step 3: Implement `resize_front_with` with direct front writes**
 
-If `new_len <= self.len`, call `self.truncate_front(new_len)` and return. Otherwise save `additional = new_len - self.len`, call `self.resize(new_len, value)`, and for a non-zero-sized `T` move only the new block to the front and set `start`:
+Do **not** implement this as "resize\* then move the appended block with one
+`ptr::copy`". The appended block can alias the destination through the mirror
+when it crosses the seam and the remaining spare capacity is smaller than
+`k`; that move duplicates and loses elements. Reserve room first, then write
+each new value directly into the free slots immediately before the old front,
+which are guaranteed free because `len + k <= capacity`.
 
-```rust
-let cap = self.mapping.len();
-let old_len = new_len - additional;
-let start = self.start;
-let new_start = if start >= additional {
-    start - additional
-} else {
-    start + cap - additional
-};
-// SAFETY: the source is the `additional` initialized elements appended at
-// `start + old_len`; the destination is the free span `new_start..start`.
-// The spans are inside the mirrored mapping and may overlap, so use
-// `ptr::copy`, which behaves like memmove. Ownership moves bitwise and the
-// stale source copies lie outside the new live span.
-unsafe {
-    let base = self.mapping.as_ptr();
-    ptr::copy(base.add(start + old_len), base.add(new_start), additional);
-}
-self.start = new_start;
-```
+- If `new_len <= self.len`, call `self.truncate_front(new_len)` and return.
+- For a zero-sized `T`, precheck `self.len + additional` and call
+  `self.push_front(f())` once per new element.
+- Otherwise `self.reserve(additional)`, compute
+  `new_start = (start + cap - additional) % cap`, and write `f()` into
+  `base.add(new_start + index)` for `index in 0..additional`.
+- Use a drop guard that removes the written prefix if `f` panics; disarm it on
+  success, then set `self.start = new_start` and `self.len = new_len`.
 
-- [ ] **Step 4: Implement `resize_front_with`**
+- [ ] **Step 4: Implement `resize_front` via `resize_front_with`**
 
-Do the same with `self.resize_with(new_len, f)`. Skip the block move for a zero-sized `T`; the count is already correct. Keep `self.len` at `new_len`.
+Call `self.resize_front_with(new_len, ...)` with a closure that clones `value`
+for the first `additional - 1` calls and moves it on the last call. This keeps
+the "owned value fills the slot next to the old front" convention and the
+`additional - 1` clone count.
 
-- [ ] **Step 5: Run the tests to verify they pass**
+- [ ] **Step 5: Add the near-full wrapped regressions**
 
-Run: `cargo test --locked --test surface --test traits --test zst`
+Add `tests/resize_front.rs` with the near-full wrapped order test and the
+drop-accounting test (the block bigger than the remaining spare capacity), plus
+a generator-panic drop-accounting test. These must fail against the old
+resize-then-copy implementation and pass against the direct-front-write one.
+
+- [ ] **Step 6: Run the tests to verify they pass**
+
+Run: `cargo test --locked --test surface --test traits --test zst --test resize_front`
 
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 7: Commit**
 
 ```bash
 git add src/ring_buf.rs tests/surface.rs tests/traits.rs tests/zst.rs
