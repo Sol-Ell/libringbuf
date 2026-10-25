@@ -226,7 +226,7 @@ fn extend_from_slice_clone_panic_keeps_a_wrapped_prefix() {
 #[test]
 fn prepend_from_slice_clone_panic_keeps_a_valid_buffer() {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let drops = Arc::new(AtomicUsize::new(0));
     let clones = Arc::new(AtomicUsize::new(0));
@@ -243,16 +243,26 @@ fn prepend_from_slice_clone_panic_keeps_a_valid_buffer() {
         b.prepend_from_slice(&src);
     }));
     assert!(result.is_err());
-    // The buffer stays valid; the exact number of prepended elements is not
-    // part of the contract.
-    assert!(!b.is_empty());
-    assert_eq!(b.back().map(|item| item.value), Some(9));
+    // The second reverse clone panics after the first one was prepended.
+    assert_eq!(b.len(), 2);
+    assert_eq!(
+        b.as_slice()
+            .iter()
+            .map(|item| item.value)
+            .collect::<Vec<_>>(),
+        [3, 9]
+    );
+
+    drop(b);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    drop(src);
+    assert_eq!(drops.load(Ordering::SeqCst), 5);
 }
 
 #[test]
 fn resize_front_clone_panic_keeps_a_valid_buffer() {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let drops = Arc::new(AtomicUsize::new(0));
     let clones = Arc::new(AtomicUsize::new(0));
@@ -269,7 +279,12 @@ fn resize_front_clone_panic_keeps_a_valid_buffer() {
         b.resize_front(4, value);
     }));
     assert!(result.is_err());
-    // The buffer remains valid; partial placement is not promised.
-    assert!(!b.is_empty());
+    // The first clone was written, then the second clone panicked; the guard
+    // drops the written clone and the original elements remain.
+    assert_eq!(b.len(), 1);
     assert_eq!(b.front().map(|item| item.value), Some(7));
+    assert_eq!(drops.load(Ordering::SeqCst), 2); // written clone + input value
+
+    drop(b);
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
 }
