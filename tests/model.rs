@@ -289,7 +289,7 @@ fn randomized_against_vecdeque() {
     check_state(0, "initial state", &buf, &model, &history, g);
 
     for step in 1..=OPERATIONS {
-        let mut kind = rng.below(22);
+        let mut kind = rng.below(24);
         // The value-returning removal operations need a live element; when the
         // buffer is empty, fall back to a push instead of testing a panic here
         // (surface.rs pins the panic behavior directly).
@@ -874,7 +874,57 @@ fn randomized_against_vecdeque() {
                     );
                 }
             }
-            _ => unreachable!("rng.below(22) returned {kind}"),
+            22 => {
+                let n = rng.below(model.len() + 1);
+                op = format!("truncate_front({n})");
+                let capacity_before = buf.capacity();
+                guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| {
+                        buf.truncate_front(n);
+                        if n < model.len() {
+                            model.drain(..model.len() - n);
+                        }
+                    },
+                );
+                if buf.capacity() != capacity_before {
+                    panic!(
+                        "{}\ntruncate_front changed capacity from {} to {}",
+                        failure_context(step, &op, &buf, &model, &history),
+                        capacity_before,
+                        buf.capacity(),
+                    );
+                }
+            }
+            23 => {
+                let value = rng.next() as u8;
+                let mut other = RingBuf::with_capacity(1);
+                let mut other_model = VecDeque::new();
+                for _ in 0..rng.below(8) {
+                    other.push_back(value);
+                    other_model.push_back(value);
+                }
+                op = "prepend".to_owned();
+                guarded(
+                    step,
+                    &op,
+                    &mut history,
+                    &mut buf,
+                    &mut model,
+                    |buf, model| {
+                        buf.prepend(&mut other);
+                        let mut combined = other_model;
+                        combined.append(model);
+                        *model = combined;
+                    },
+                );
+                assert!(other.is_empty(), "prepend left elements in the source");
+            }
+            _ => unreachable!("rng.below(24) returned {kind}"),
         }
 
         check_state(step, &op, &buf, &model, &history, g);
