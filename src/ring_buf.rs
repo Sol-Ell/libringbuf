@@ -557,6 +557,19 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
+    /// Keeps the last `len` readable elements, dropping the rest.
+    ///
+    /// Does nothing if `len` is greater than or equal to the current
+    /// [`len`](Self::len). This is the front-side counterpart of
+    /// [`truncate`](Self::truncate).
+    pub fn truncate_front(&mut self, len: usize) {
+        if len >= self.len {
+            return;
+        }
+        let remove = self.len - len;
+        drop(self.drain(..remove));
+    }
+
     /// Removes all readable elements, dropping them and keeping the mapping and
     /// capacity.
     pub fn clear(&mut self) {

@@ -263,3 +263,17 @@ fn retain_moves_kept_elements_and_drops_rejected_once() {
     // Created: `cap` initial elements + `freed` refilled elements.
     assert_eq!(n.load(Ordering::SeqCst), cap + freed);
 }
+
+#[test]
+fn truncate_front_drops_the_prefix_exactly_once() {
+    let n = counter();
+    let mut b = RingBuf::new();
+    for i in 0..4 {
+        b.push_back(D(i, n.clone()));
+    }
+    b.truncate_front(1);
+    assert_eq!(n.load(Ordering::SeqCst), 3);
+    assert_eq!(b.len(), 1);
+    drop(b);
+    assert_eq!(n.load(Ordering::SeqCst), 4);
+}

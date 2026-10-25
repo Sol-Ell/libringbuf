@@ -233,3 +233,27 @@ fn zst_manipulation_keeps_lengths() {
     b.clear();
     assert!(b.is_empty());
 }
+
+#[test]
+fn truncate_front_keeps_the_last_elements_in_order() {
+    let mut b = RingBuf::new();
+    b.extend_from_slice(&[1u8, 2, 3, 4, 5]);
+    b.truncate_front(2);
+    assert_eq!(b.as_slice(), &[4, 5]);
+    b.truncate_front(10);
+    assert_eq!(b.as_slice(), &[4, 5]);
+    b.truncate_front(0);
+    assert!(b.is_empty());
+}
+
+#[test]
+fn truncate_front_handles_a_wrapped_buffer() {
+    let g = RingBuf::<u8>::capacity_granularity();
+    let mut b = RingBuf::<u8>::with_capacity(2 * g);
+    let cap = b.capacity();
+    b.extend_from_slice(&vec![7u8; cap]);
+    b.drain(..cap / 2).for_each(drop);
+    b.push_back(9);
+    b.truncate_front(3);
+    assert_eq!(b.as_slice(), &[7, 7, 9]);
+}

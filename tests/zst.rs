@@ -129,3 +129,14 @@ fn zst_extend_from_slice_owns_every_clone() {
     drop(src);
     assert_eq!(drops(), 6);
 }
+
+#[test]
+fn zst_truncate_front_updates_the_count() {
+    let mut b = RingBuf::<Zst>::new();
+    // SAFETY: `5` is at most `usize::MAX`, and `Zst` is inhabited.
+    unsafe { b.set_len(5) };
+    b.truncate_front(2);
+    assert_eq!(b.len(), 2);
+    drop(b);
+    assert_eq!(drops(), 5);
+}
