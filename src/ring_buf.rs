@@ -26,11 +26,9 @@ const MAX_BYTES: usize = isize::MAX as usize / 2;
 /// [`spare_capacity_mut`](Self::spare_capacity_mut) exposes every spare slot as
 /// one contiguous `MaybeUninit` slice.
 ///
-/// Capacity is expressed in elements. For non-zero-sized element types it is
-/// either zero or large enough that the byte capacity is a multiple of both
-/// [`capacity_granularity`](Self::capacity_granularity) and
-/// `size_of::<T>()`; constructors and growth round requests up accordingly.
-/// Zero-sized element types never allocate and report `usize::MAX` capacity.
+/// Capacity is expressed in elements. A requested capacity may be rounded up,
+/// so [`capacity`](Self::capacity) can be larger than the request. Zero-sized
+/// element types never allocate and report `usize::MAX` capacity.
 ///
 /// A buffer must be created and used in the same process. Using one buffer in
 /// both a parent and a forked child is not supported.
@@ -60,15 +58,14 @@ impl<T> RingBuf<T> {
 
     /// Creates an empty buffer with capacity for at least `capacity` elements.
     ///
-    /// The capacity is rounded up so that the byte capacity is a multiple of
-    /// both [`capacity_granularity`](Self::capacity_granularity) and
-    /// `size_of::<T>()`; a `capacity` of zero performs no allocation.
+    /// The actual capacity may be larger than requested. A `capacity` of zero
+    /// performs no allocation.
     ///
     /// # Panics
     ///
-    /// Panics if the requested capacity overflows the maximum supported
-    /// capacity, if the element alignment exceeds the platform granularity, or
-    /// if the operating system refuses the mapping.
+    /// Panics if the requested capacity cannot be provided, including capacity
+    /// overflow, an unsupported element alignment, or an operating-system
+    /// mapping failure.
     pub fn with_capacity(capacity: usize) -> Self {
         Self::try_with_capacity(capacity).unwrap_or_else(|err| panic!("{err}"))
     }
@@ -128,15 +125,9 @@ impl<T> RingBuf<T> {
 
     /// Returns the allocation granularity used for mirrored mappings.
     ///
-    /// For non-zero-sized element types the byte capacity of a mapping is a
-    /// multiple of this value. It is queried from the operating system (the
-    /// page size on Unix, the allocation granularity on Windows) and cached
-    /// after the first call.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the operating system reports an invalid (non-positive or
-    /// non-power-of-two) granularity, which supported platforms do not do.
+    /// This exists for the test and benchmark suites and is not part of the
+    /// documented API.
+    #[doc(hidden)]
     pub fn capacity_granularity() -> usize {
         granularity().unwrap_or_else(|err| {
             let err: TryReserveError = err.into();

@@ -80,7 +80,7 @@ impl fmt::Display for TryReserveError {
                 f.write_str("mirrored memory is not supported on this platform")
             }
             TryReserveErrorKind::UnsupportedElement => {
-                f.write_str("element alignment exceeds the platform's mapping granularity")
+                f.write_str("element type alignment is not supported for a ring buffer")
             }
         }
     }
@@ -127,7 +127,7 @@ mod tests {
         let e = TryReserveError::unsupported_element();
         assert_eq!(
             std::format!("{e}"),
-            "element alignment exceeds the platform's mapping granularity"
+            "element type alignment is not supported for a ring buffer"
         );
     }
 
