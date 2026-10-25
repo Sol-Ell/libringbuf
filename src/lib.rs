@@ -16,6 +16,8 @@ mod os;
 mod ring_buf;
 #[cfg(feature = "serde")]
 mod serde_impl;
+#[cfg(feature = "zeroize")]
+mod zeroize_impl;
 
 pub use drain::Drain;
 pub use error::TryReserveError;

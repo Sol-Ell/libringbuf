@@ -232,6 +232,34 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
+    /// Overwrites the whole backing storage with zeros.
+    ///
+    /// The caller must have cleared the readable length, so no live element
+    /// references remain.
+    #[cfg(feature = "zeroize")]
+    pub(crate) fn zeroize_backing(&mut self) {
+        use zeroize::Zeroize;
+
+        let size = size_of::<T>();
+        if size == 0 {
+            return;
+        }
+        let Some(bytes) = self.mapping.len().checked_mul(size) else {
+            return;
+        };
+        if bytes == 0 {
+            return;
+        }
+        // SAFETY: `mapping` owns `2 * bytes` bytes and `bytes` is one full
+        // view. The two views alias, so zeroizing the first view wipes both.
+        // No element references remain because the caller has already cleared
+        // the buffer.
+        let storage = unsafe {
+            slice::from_raw_parts_mut(self.mapping.as_ptr().cast::<u8>(), bytes)
+        };
+        storage.zeroize();
+    }
+
     /// Returns a reference to the front element, or `None` if the buffer is
     /// empty.
     #[inline]
