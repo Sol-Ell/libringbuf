@@ -268,25 +268,14 @@ impl<T> RingBuf<T> {
     /// Position zero is the front element; positions increase towards the back.
     #[inline]
     pub fn get(&self, index: usize) -> Option<&T> {
-        let physical = self.get_index(index)?;
-        // SAFETY: `get_index` checked `index < len`, so it returned a physical
-        // index in `0..capacity` (the mapping covers a whole period) whose slot
-        // is initialized, because only the first `len` logical slots are
-        // readable. `&self` makes the shared reference valid for the borrow,
-        // and the element cannot be aliased by `spare_capacity_mut` through a
-        // simultaneous `&mut self`.
-        unsafe { Some(&*self.mapping.as_ptr().add(physical)) }
+        self.as_slice().get(index)
     }
 
     /// Returns a mutable reference to the element at logical position `index`,
     /// or `None` if `index >= len()`.
     #[inline]
     pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        let physical = self.get_index(index)?;
-        // SAFETY: as in `get`, the slot is initialized and inside the live
-        // mapping. `&mut self` makes the returned reference the only live
-        // reference to that element.
-        unsafe { Some(&mut *self.mapping.as_ptr().add(physical)) }
+        self.as_mut_slice().get_mut(index)
     }
 
     /// Returns an iterator over the readable elements in logical order.
@@ -341,16 +330,10 @@ impl<T> RingBuf<T> {
     ///
     /// Panics if growing fails (see [`push_back`](Self::push_back)).
     pub fn push_back_mut(&mut self, value: T) -> &mut T {
-        if self.is_full() {
-            self.reserve(1);
-        }
-        let index = self.write_back(value);
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-        // SAFETY: `write_back` initialized the element at `index` and returned
-        // a physical position inside the live mapping. `&mut self` makes the
-        // returned reference the only one to that element.
-        unsafe { &mut *self.mapping.as_ptr().add(index) }
+        self.push_back(value);
+        self.as_mut_slice()
+            .last_mut()
+            .expect("push_back stores one element")
     }
 
     /// Prepends `value` to the front of the buffer, growing if it is full, and
@@ -360,16 +343,10 @@ impl<T> RingBuf<T> {
     ///
     /// Panics if growing fails (see [`push_front`](Self::push_front)).
     pub fn push_front_mut(&mut self, value: T) -> &mut T {
-        if self.is_full() {
-            self.reserve(1);
-        }
-        let index = self.write_front(value);
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-        // SAFETY: `write_front` initialized the element at `index` and returned
-        // a physical position inside the live mapping. `&mut self` makes the
-        // returned reference the only one to that element.
-        unsafe { &mut *self.mapping.as_ptr().add(index) }
+        self.push_front(value);
+        self.as_mut_slice()
+            .first_mut()
+            .expect("push_front stores one element")
     }
 
     /// Appends `value` to the back of the buffer, growing if it is full.
@@ -393,13 +370,11 @@ impl<T> RingBuf<T> {
                 return Err(value);
             }
         }
-        let index = self.write_back(value);
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-        // SAFETY: `write_back` initialized the element at `index` and returned
-        // a physical position inside the live mapping. `&mut self` makes the
-        // returned reference the only one to that element.
-        Ok(unsafe { &mut *self.mapping.as_ptr().add(index) })
+        self.push_back(value);
+        Ok(self
+            .as_mut_slice()
+            .last_mut()
+            .expect("try_push_back stores one element"))
     }
 
     /// Prepends `value` to the front of the buffer, growing if it is full.
@@ -421,13 +396,11 @@ impl<T> RingBuf<T> {
                 return Err(value);
             }
         }
-        let index = self.write_front(value);
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-        // SAFETY: `write_front` initialized the element at `index` and returned
-        // a physical position inside the live mapping. `&mut self` makes the
-        // returned reference the only one to that element.
-        Ok(unsafe { &mut *self.mapping.as_ptr().add(index) })
+        self.push_front(value);
+        Ok(self
+            .as_mut_slice()
+            .first_mut()
+            .expect("try_push_front stores one element"))
     }
 
     /// Appends `value` to the back without ever allocating.
@@ -440,13 +413,11 @@ impl<T> RingBuf<T> {
             self.debug_assert_invariants();
             return Err(value);
         }
-        let index = self.write_back(value);
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-        // SAFETY: `write_back` initialized the element at `index` and returned
-        // a physical position inside the live mapping. `&mut self` makes the
-        // returned reference the only one to that element.
-        Ok(unsafe { &mut *self.mapping.as_ptr().add(index) })
+        self.push_back(value);
+        Ok(self
+            .as_mut_slice()
+            .last_mut()
+            .expect("within-capacity push stores one element"))
     }
 
     /// Prepends `value` to the front without ever allocating.
@@ -459,13 +430,11 @@ impl<T> RingBuf<T> {
             self.debug_assert_invariants();
             return Err(value);
         }
-        let index = self.write_front(value);
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-        // SAFETY: `write_front` initialized the element at `index` and returned
-        // a physical position inside the live mapping. `&mut self` makes the
-        // returned reference the only one to that element.
-        Ok(unsafe { &mut *self.mapping.as_ptr().add(index) })
+        self.push_front(value);
+        Ok(self
+            .as_mut_slice()
+            .first_mut()
+            .expect("within-capacity push stores one element"))
     }
 
     /// Removes and returns the front element, or `None` if the buffer is
@@ -1425,25 +1394,7 @@ impl<T> RingBuf<T> {
             "swap_remove_front index (is {index}) should be < len (is {})",
             self.len
         );
-        if Self::SIZE == 0 {
-            return self
-                .pop_front()
-                .expect("len is non-zero after the bounds check");
-        }
-        let front = self.start;
-        let target = self.get_index(index).expect("index is below len");
-        if target != front {
-            // SAFETY: `front` and `target` are physical indices of live,
-            // aligned elements inside the mapping. They are distinct logical
-            // positions within one period, so their slots cannot alias.
-            // `ptr::swap` swaps the two values without dropping either.
-            unsafe {
-                let base = self.mapping.as_ptr();
-                ptr::swap(base.add(front), base.add(target));
-            }
-        }
-        // The target element is now at the front, so popping the front removes
-        // and returns it without running its destructor.
+        self.as_mut_slice().swap(index, 0);
         self.pop_front()
             .expect("len is non-zero after the bounds check")
     }
@@ -1453,8 +1404,7 @@ impl<T> RingBuf<T> {
     ///
     /// Unlike [`swap_remove_front`](Self::swap_remove_front), this method does
     /// not panic for an out-of-bounds index; the buffer is left unchanged in
-    /// that case. In debug builds it still panics if the buffer is accessed
-    /// from a different process.
+    /// that case.
     pub fn try_swap_remove_front(&mut self, index: usize) -> Option<T> {
         if index < self.len {
             Some(self.swap_remove_front(index))
@@ -1484,25 +1434,8 @@ impl<T> RingBuf<T> {
             "swap_remove_back index (is {index}) should be < len (is {})",
             self.len
         );
-        if Self::SIZE == 0 {
-            return self
-                .pop_back()
-                .expect("len is non-zero after the bounds check");
-        }
-        let back = self.get_index(self.len - 1).expect("len is non-zero");
-        let target = self.get_index(index).expect("index is below len");
-        if target != back {
-            // SAFETY: `back` and `target` are physical indices of live,
-            // aligned elements inside the mapping. They are distinct logical
-            // positions within one period, so their slots cannot alias.
-            // `ptr::swap` swaps the two values without dropping either.
-            unsafe {
-                let base = self.mapping.as_ptr();
-                ptr::swap(base.add(target), base.add(back));
-            }
-        }
-        // The target element is now at the back, so popping the back removes
-        // and returns it without running its destructor.
+        let last = self.len - 1;
+        self.as_mut_slice().swap(index, last);
         self.pop_back()
             .expect("len is non-zero after the bounds check")
     }
@@ -1512,8 +1445,7 @@ impl<T> RingBuf<T> {
     ///
     /// Unlike [`swap_remove_back`](Self::swap_remove_back), this method does
     /// not panic for an out-of-bounds index; the buffer is left unchanged in
-    /// that case. In debug builds it still panics if the buffer is accessed
-    /// from a different process.
+    /// that case.
     pub fn try_swap_remove_back(&mut self, index: usize) -> Option<T> {
         if index < self.len {
             Some(self.swap_remove_back(index))
@@ -2017,25 +1949,6 @@ impl<T> RingBuf<T> {
         let cap = self.mapping.len();
         let index = self.start + self.len;
         if index >= cap { index - cap } else { index }
-    }
-
-    /// Returns the physical index of the element at logical position `index`,
-    /// or `None` if `index >= len`.
-    ///
-    /// The result is in `0..capacity`; the caller may add it to the mapping
-    /// base without wrapping.
-    #[inline]
-    fn get_index(&self, index: usize) -> Option<usize> {
-        if index >= self.len {
-            return None;
-        }
-        let cap = self.mapping.len();
-        let physical = self.start + index;
-        Some(if physical >= cap {
-            physical - cap
-        } else {
-            physical
-        })
     }
 
     /// Writes `value` at the back of the buffer, assuming it has spare

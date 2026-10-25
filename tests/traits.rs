@@ -245,7 +245,7 @@ fn prepend_from_slice_clone_panic_keeps_a_valid_buffer() {
     assert!(result.is_err());
     // The buffer stays valid; the exact number of prepended elements is not
     // part of the contract.
-    assert!(b.len() >= 1);
+    assert!(!b.is_empty());
     assert_eq!(b.back().map(|item| item.value), Some(9));
 }
 
@@ -270,6 +270,6 @@ fn resize_front_clone_panic_keeps_a_valid_buffer() {
     }));
     assert!(result.is_err());
     // The buffer remains valid; partial placement is not promised.
-    assert!(b.len() >= 1);
+    assert!(!b.is_empty());
     assert_eq!(b.front().map(|item| item.value), Some(7));
 }
