@@ -577,6 +577,35 @@ fn growth_comparison(c: &mut Criterion) {
     group.finish();
 }
 
+/// Measures the allocation fallback of `map`; the 8-byte source period is a
+/// power of two and therefore never divisible by the 3-byte target size.
+fn map_fallback(c: &mut Criterion) {
+    const LEN: usize = 1024;
+
+    let mut group = c.benchmark_group("map_fallback");
+    group.bench_function("u64_to_u8x3", |b| {
+        b.iter_batched(
+            || {
+                let mut ring = RingBuf::<u64>::with_capacity(LEN);
+                ring.extend((0..LEN).map(|value| value as u64));
+                ring
+            },
+            |ring| {
+                let mapped: RingBuf<[u8; 3]> = ring.map(|value| {
+                    [
+                        value as u8,
+                        (value >> 8) as u8,
+                        (value >> 16) as u8,
+                    ]
+                });
+                black_box(mapped);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     fill_drain,
@@ -588,5 +617,6 @@ criterion_group!(
     generic_struct,
     growth,
     growth_comparison,
+    map_fallback,
 );
 criterion_main!(benches);
