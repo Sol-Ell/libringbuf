@@ -248,3 +248,28 @@ fn prepend_from_slice_clone_panic_keeps_a_valid_buffer() {
     assert!(b.len() >= 1);
     assert_eq!(b.back().map(|item| item.value), Some(9));
 }
+
+#[test]
+fn resize_front_clone_panic_keeps_a_valid_buffer() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let clones = Arc::new(AtomicUsize::new(0));
+    let make = |value: u32| PanicOnClone {
+        value,
+        drops: Arc::clone(&drops),
+        clones: Arc::clone(&clones),
+    };
+
+    let mut b = RingBuf::new();
+    b.push_back(make(7));
+    let value = make(1);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        b.resize_front(4, value);
+    }));
+    assert!(result.is_err());
+    // The buffer remains valid; partial placement is not promised.
+    assert!(b.len() >= 1);
+    assert_eq!(b.front().map(|item| item.value), Some(7));
+}

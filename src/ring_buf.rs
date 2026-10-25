@@ -998,6 +998,101 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
+    /// Resizes the buffer to `new_len` elements at the front.
+    ///
+    /// If `new_len` is greater than [`len`](Self::len), the buffer is extended
+    /// at the front with clones of `value`: every new slot except the last
+    /// receives a clone, and the owned `value` fills the slot next to the old
+    /// front. If `new_len` is smaller, the excess front is shortened and
+    /// dropped. Growth costs O(`k`) element moves when no reallocation is
+    /// needed, where `k` is the number of new elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if
+    /// `T::clone` panics. If a clone panics, some new elements may remain at the
+    /// back; the buffer remains valid.
+    pub fn resize_front(&mut self, new_len: usize, value: T)
+    where
+        T: Clone,
+    {
+        if new_len <= self.len {
+            self.truncate_front(new_len);
+            return;
+        }
+        let additional = new_len - self.len;
+        let old_len = self.len;
+        self.resize(new_len, value);
+        if Self::SIZE != 0 {
+            let cap = self.mapping.len();
+            let start = self.start;
+            let new_start = if start >= additional {
+                start - additional
+            } else {
+                start + cap - additional
+            };
+            // SAFETY: the source is the `additional` initialized elements
+            // appended at `start + old_len`; the destination is the free span
+            // `new_start..start`. Both lie inside the live mirrored mapping and
+            // may overlap, so `ptr::copy` (memmove) is used. Ownership moves
+            // bitwise, and the stale source copies lie outside the new live
+            // span.
+            unsafe {
+                let base = self.mapping.as_ptr();
+                ptr::copy(base.add(start + old_len), base.add(new_start), additional);
+            }
+            self.start = new_start;
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+    }
+
+    /// Resizes the buffer to `new_len` elements at the front, calling `f` once
+    /// per new element.
+    ///
+    /// If `new_len` is greater than [`len`](Self::len), the buffer grows and
+    /// the new slots are filled with values produced by `f` in front-to-back
+    /// order. If `new_len` is smaller, the excess front is shortened and
+    /// dropped; `f` is not called. Growth costs O(`k`) element moves when no
+    /// reallocation is needed, where `k` is the number of new elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if `f`
+    /// panics. If `f` panics, some new elements may remain at the back; the
+    /// buffer remains valid.
+    pub fn resize_front_with<F>(&mut self, new_len: usize, f: F)
+    where
+        F: FnMut() -> T,
+    {
+        if new_len <= self.len {
+            self.truncate_front(new_len);
+            return;
+        }
+        let additional = new_len - self.len;
+        let old_len = self.len;
+        self.resize_with(new_len, f);
+        if Self::SIZE != 0 {
+            let cap = self.mapping.len();
+            let start = self.start;
+            let new_start = if start >= additional {
+                start - additional
+            } else {
+                start + cap - additional
+            };
+            // SAFETY: as in `resize_front`; the source block is the `additional`
+            // appended elements and the destination is the free span before the
+            // old front. The overlapping move is handled by `ptr::copy`.
+            unsafe {
+                let base = self.mapping.as_ptr();
+                ptr::copy(base.add(start + old_len), base.add(new_start), additional);
+            }
+            self.start = new_start;
+        }
+        #[cfg(debug_assertions)]
+        self.debug_assert_invariants();
+    }
+
     /// Splits the buffer in two at `at`, returning the tail `at..len`.
     ///
     /// `self` keeps the elements `0..at`; the returned buffer holds `at..len`

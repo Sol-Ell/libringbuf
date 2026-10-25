@@ -349,3 +349,27 @@ fn split_off_front_past_len_panics_without_mutating() {
     assert!(got.is_err());
     assert_eq!(b.as_slice(), &[1, 2, 3]);
 }
+
+#[test]
+fn resize_front_grows_and_shrinks_at_the_front() {
+    let mut b = RingBuf::new();
+    b.extend_from_slice(&[3u8, 4]);
+    b.resize_front(4, 9);
+    assert_eq!(b.as_slice(), &[9, 9, 3, 4]);
+    b.resize_front(6, 8);
+    assert_eq!(b.as_slice(), &[8, 8, 9, 9, 3, 4]);
+    b.resize_front(2, 0);
+    assert_eq!(b.as_slice(), &[3, 4]);
+}
+
+#[test]
+fn resize_front_with_calls_the_generator_in_front_order() {
+    let mut b = RingBuf::new();
+    b.extend_from_slice(&[3u8, 4]);
+    let mut next = 0u8;
+    b.resize_front_with(4, || {
+        next += 1;
+        next
+    });
+    assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
+}

@@ -171,3 +171,29 @@ fn zst_split_off_front_updates_counts() {
     drop(b);
     assert_eq!(drops(), 5);
 }
+
+#[test]
+fn resize_front_handles_a_wrapped_buffer() {
+    let g = RingBuf::<u8>::capacity_granularity();
+    let mut b = RingBuf::<u8>::with_capacity(2 * g);
+    let cap = b.capacity();
+    b.extend_from_slice(&vec![3u8; cap]);
+    b.drain(..cap / 2).for_each(drop);
+    b.push_back(4);
+
+    b.resize_front(cap / 2 + 3, 9);
+    assert_eq!(&b.as_slice()[..3], &[9, 9, 3]);
+    assert_eq!(b.back(), Some(&4));
+}
+
+#[test]
+fn zst_resize_front_updates_the_count() {
+    let mut b = RingBuf::<Zst>::new();
+    b.push_back(Zst);
+    b.resize_front(4, Zst);
+    assert_eq!(b.len(), 4);
+    b.resize_front_with(2, || Zst);
+    assert_eq!(b.len(), 2);
+    drop(b);
+    assert_eq!(drops(), 4);
+}
