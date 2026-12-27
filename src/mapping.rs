@@ -30,7 +30,7 @@ impl<T> Mapping<T> {
     /// The pointer is dangling but aligned for `T`. For a zero-sized `T` the
     /// capacity is `usize::MAX`, matching `Vec`'s zero-sized-type policy; for
     /// every other `T` it is zero.
-    pub(crate) fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         let cap = if size_of::<T>() == 0 { usize::MAX } else { 0 };
         Self {
             base: NonNull::dangling(),
@@ -70,7 +70,7 @@ impl<T> Mapping<T> {
 
     /// Returns the capacity of one view, in elements.
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.cap
     }
 

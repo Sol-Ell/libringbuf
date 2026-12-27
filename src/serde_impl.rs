@@ -54,16 +54,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for RingBufVisitor<T> {
             let _ = ring.try_reserve(hint);
         }
         while let Some(value) = seq.next_element()? {
-            // Reserve explicitly so the concrete `TryReserveError`, not just
-            // the rejected value, reaches the deserializer's error type.
-            if let Err(err) = ring.try_reserve(1) {
-                return Err(de::Error::custom(err));
-            }
-            // The reservation above guarantees capacity. Keep the fallible
-            // insert so that a broken invariant reports an error instead of
-            // panicking.
-            ring.try_push_back(value)
-                .map_err(|_| de::Error::custom("ring buffer failed to grow"))?;
+            ring.try_push_back(value).map_err(de::Error::custom)?;
         }
         Ok(ring)
     }

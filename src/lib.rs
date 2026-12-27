@@ -24,6 +24,6 @@ mod serde_impl;
 mod zeroize_impl;
 
 pub use drain::Drain;
-pub use error::TryReserveError;
+pub use error::{TryPushError, TryReserveError, TryReserveErrorKind};
 pub use into_iter::IntoIter;
 pub use ring_buf::RingBuf;

@@ -43,8 +43,10 @@ virtual address space than the data it holds, which matters for large buffers
 or when you create many small ones.
 
 - Use `try_with_capacity`, `try_reserve`, or `try_reserve_exact` to handle
-  allocation failures, capacity overflow, or unsupported element alignment
-  through `TryReserveError`.
+  allocation failures. Check `TryReserveError::kind()` for the cause and
+  `raw_os_error()` for an OS error code when available.
+- Use `try_push_back` or `try_push_front` to grow on demand. If growth fails,
+  `TryPushError` gives you the rejected `value` and the reservation `error`.
 - Use `try_push_back_within_capacity` or `try_push_front_within_capacity` to
   avoid growing the buffer. Both return the value if the buffer is full.
 - Zero-sized elements require no allocation and have a capacity of `usize::MAX`.

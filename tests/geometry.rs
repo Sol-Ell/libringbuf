@@ -2,7 +2,28 @@
 
 use core::mem::{align_of, size_of};
 
-use libringbuf::RingBuf;
+use libringbuf::{RingBuf, TryReserveErrorKind};
+
+#[test]
+fn empty_buffers_and_their_properties_are_const() {
+    static EMPTY: RingBuf<u8> = RingBuf::new();
+    const STATE: (usize, usize, bool, bool) = (
+        EMPTY.len(),
+        EMPTY.capacity(),
+        EMPTY.is_empty(),
+        EMPTY.is_full(),
+    );
+    assert_eq!(STATE, (0, 0, true, true));
+}
+
+#[test]
+fn capacity_overflow_is_distinct_from_an_os_error() {
+    let mut b: RingBuf<_> = [1u8, 2].into_iter().collect();
+    let err = b.try_reserve(usize::MAX).unwrap_err();
+    assert_eq!(err.kind(), TryReserveErrorKind::CapacityOverflow);
+    assert_eq!(err.raw_os_error(), None);
+    assert_eq!(b.as_slice(), &[1, 2]);
+}
 
 fn check<T>(requested: usize) {
     let mut b = RingBuf::<T>::with_capacity(requested);
@@ -63,8 +84,10 @@ fn over_aligned_types_are_aligned_even_when_empty() {
             assert!(b.as_ptr().is_aligned());
             assert!(b.spare_capacity_mut().as_ptr().is_aligned());
         }
-        Err(_) => {
-            assert!(align_of::<OverAligned>() > RingBuf::<OverAligned>::capacity_granularity())
+        Err(err) => {
+            assert!(align_of::<OverAligned>() > RingBuf::<OverAligned>::capacity_granularity());
+            assert_eq!(err.kind(), TryReserveErrorKind::UnsupportedAlignment);
+            assert_eq!(err.raw_os_error(), None);
         }
     }
 }

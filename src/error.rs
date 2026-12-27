@@ -2,29 +2,34 @@ use core::fmt;
 
 /// The buffer could not reserve the requested capacity.
 ///
-/// The requested size may be too large, the element alignment may be
-/// unsupported, or the operating system may have refused the allocation.
-pub struct TryReserveError {
-    pub(crate) kind: TryReserveErrorKind,
-}
-
-#[allow(dead_code)] // `CapacityOverflow` is constructed by capacity ops added in later tasks.
+/// Use [`kind`](Self::kind) to handle different failures without parsing the
+/// error message.
 #[derive(Debug)]
-pub(crate) enum TryReserveErrorKind {
-    CapacityOverflow,
-    Allocation(AllocError),
-    Unsupported,
-    UnsupportedElement,
+pub struct TryReserveError {
+    kind: TryReserveErrorKind,
+    raw_os_error: Option<i32>,
 }
 
-#[allow(dead_code)] // `Unsupported` is constructed only on Windows; Linux still matches it.
+/// The reason a buffer could not reserve space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TryReserveErrorKind {
+    /// The requested length or allocation size is too large.
+    CapacityOverflow,
+    /// The operating system refused the allocation.
+    Allocation,
+    /// The platform lacks support needed to allocate a ring buffer.
+    UnsupportedPlatform,
+    /// The buffer cannot meet the element's alignment requirement.
+    UnsupportedAlignment,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AllocError {
     Os(i32),
     Unsupported,
 }
 
-#[allow(dead_code)] // Consumed by the mapping backends added in later tasks.
 impl AllocError {
     pub(crate) const fn os(code: i32) -> Self {
         Self::Os(code)
@@ -35,29 +40,36 @@ impl AllocError {
     }
 }
 
-#[allow(dead_code)] // `capacity_overflow` is used by capacity ops added in later tasks.
 impl TryReserveError {
+    /// Returns the reason the reservation failed.
+    ///
+    /// ```
+    /// use libringbuf::{RingBuf, TryReserveErrorKind};
+    ///
+    /// let mut buf = RingBuf::<u8>::new();
+    /// let err = buf.try_reserve(usize::MAX).unwrap_err();
+    /// assert_eq!(err.kind(), TryReserveErrorKind::CapacityOverflow);
+    /// ```
+    pub const fn kind(&self) -> TryReserveErrorKind {
+        self.kind
+    }
+
+    /// Returns the operating system error code, if one was reported.
+    pub const fn raw_os_error(&self) -> Option<i32> {
+        self.raw_os_error
+    }
+
     pub(crate) const fn capacity_overflow() -> Self {
         Self {
             kind: TryReserveErrorKind::CapacityOverflow,
-        }
-    }
-
-    pub(crate) const fn allocation(code: i32) -> Self {
-        Self {
-            kind: TryReserveErrorKind::Allocation(AllocError::Os(code)),
-        }
-    }
-
-    pub(crate) const fn unsupported() -> Self {
-        Self {
-            kind: TryReserveErrorKind::Unsupported,
+            raw_os_error: None,
         }
     }
 
     pub(crate) const fn unsupported_element() -> Self {
         Self {
-            kind: TryReserveErrorKind::UnsupportedElement,
+            kind: TryReserveErrorKind::UnsupportedAlignment,
+            raw_os_error: None,
         }
     }
 }
@@ -65,37 +77,70 @@ impl TryReserveError {
 impl From<AllocError> for TryReserveError {
     fn from(err: AllocError) -> Self {
         match err {
-            AllocError::Os(code) => Self::allocation(code),
-            AllocError::Unsupported => Self::unsupported(),
+            AllocError::Os(code) => Self {
+                kind: TryReserveErrorKind::Allocation,
+                raw_os_error: Some(code),
+            },
+            AllocError::Unsupported => Self {
+                kind: TryReserveErrorKind::UnsupportedPlatform,
+                raw_os_error: None,
+            },
         }
     }
 }
 
 impl fmt::Display for TryReserveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.kind {
+        match self.kind {
             TryReserveErrorKind::CapacityOverflow => f.write_str("capacity overflow"),
-            TryReserveErrorKind::Allocation(AllocError::Os(code)) => {
-                write!(f, "memory allocation failed (os error {code})")
+            TryReserveErrorKind::Allocation => {
+                f.write_str("memory allocation failed")?;
+                if let Some(code) = self.raw_os_error {
+                    write!(f, " (os error {code})")?;
+                }
+                Ok(())
             }
-            TryReserveErrorKind::Allocation(AllocError::Unsupported)
-            | TryReserveErrorKind::Unsupported => {
+            TryReserveErrorKind::UnsupportedPlatform => {
                 f.write_str("mirrored memory is not supported on this platform")
             }
-            TryReserveErrorKind::UnsupportedElement => {
+            TryReserveErrorKind::UnsupportedAlignment => {
                 f.write_str("element type alignment is not supported for a ring buffer")
             }
         }
     }
 }
 
-impl fmt::Debug for TryReserveError {
+impl core::error::Error for TryReserveError {}
+
+/// A failed [`try_push_back`](crate::RingBuf::try_push_back) or
+/// [`try_push_front`](crate::RingBuf::try_push_front).
+pub struct TryPushError<T> {
+    /// The value that could not be inserted.
+    pub value: T,
+    /// The reason the buffer could not grow.
+    pub error: TryReserveError,
+}
+
+// Reporting a failed push should work even if the payload isn't Debug.
+impl<T> fmt::Debug for TryPushError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.kind, f)
+        f.debug_struct("TryPushError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
     }
 }
 
-impl core::error::Error for TryReserveError {}
+impl<T> fmt::Display for TryPushError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl<T> core::error::Error for TryPushError<T> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -105,8 +150,8 @@ mod tests {
     fn messages_distinguish_the_failure_causes() {
         let errors = [
             TryReserveError::capacity_overflow(),
-            TryReserveError::allocation(12),
-            TryReserveError::unsupported(),
+            AllocError::os(12).into(),
+            AllocError::unsupported().into(),
             TryReserveError::unsupported_element(),
         ];
         let messages = errors.each_ref().map(|e| std::format!("{e}"));
@@ -120,24 +165,25 @@ mod tests {
     }
 
     #[test]
-    fn display_allocation_includes_os_code() {
+    fn allocation_preserves_os_code() {
         let e: TryReserveError = AllocError::os(1234).into();
-        assert!(matches!(
-            e.kind,
-            TryReserveErrorKind::Allocation(AllocError::Os(1234))
-        ));
+        assert_eq!(e.kind(), TryReserveErrorKind::Allocation);
+        assert_eq!(e.raw_os_error(), Some(1234));
         assert!(std::format!("{e}").contains("1234"));
     }
 
     #[test]
     fn alloc_error_unsupported_maps_to_unsupported() {
         let e: TryReserveError = AllocError::Unsupported.into();
-        assert!(matches!(e.kind, TryReserveErrorKind::Unsupported));
+        assert_eq!(e.kind(), TryReserveErrorKind::UnsupportedPlatform);
+        assert_eq!(e.raw_os_error(), None);
     }
 
     #[test]
     fn implements_core_error() {
+        struct Payload;
         fn assert_error<E: core::error::Error>() {}
         assert_error::<TryReserveError>();
+        assert_error::<TryPushError<Payload>>();
     }
 }

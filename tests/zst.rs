@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use libringbuf::RingBuf;
+use libringbuf::{RingBuf, TryReserveErrorKind};
 
 thread_local! {
     static CLONES: Cell<usize> = const { Cell::new(0) };
@@ -120,16 +120,17 @@ fn zst_spare_capacity_and_set_len_track_counts() {
 
 #[test]
 fn zst_try_push_at_maximum_length_returns_err() {
-    // Only reachable through `set_len`: a safe ZST buffer grows one element at
-    // a time and can never have `usize::MAX` spare elements to grow into.
-    let mut b: RingBuf<()> = RingBuf::new();
-    // SAFETY: `usize::MAX` is exactly the capacity of a ZST buffer, and `()` is
-    // inhabited, so publishing the whole length has no initialization
-    // obligation. `()` has no destructor, so the buffer can still be dropped.
+    #[derive(Debug)]
+    struct Token;
+    let mut b: RingBuf<Token> = RingBuf::new();
+    // SAFETY: Token is an inhabited ZST with no destructor. Every slot is
+    // valid without writing any bytes, and the length equals capacity.
     unsafe { b.set_len(usize::MAX) };
     assert_eq!(b.len(), usize::MAX);
-    assert!(b.try_push_back(()).is_err());
-    assert!(b.try_push_front(()).is_err());
+    let back = b.try_push_back(Token).unwrap_err();
+    assert_eq!(back.error.kind(), TryReserveErrorKind::CapacityOverflow);
+    let front = b.try_push_front(back.value).unwrap_err();
+    assert_eq!(front.error.kind(), TryReserveErrorKind::CapacityOverflow);
     assert_eq!(b.len(), usize::MAX);
 }
 

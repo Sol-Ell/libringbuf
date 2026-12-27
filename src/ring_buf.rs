@@ -10,9 +10,9 @@ use core::ptr;
 use core::ptr::NonNull;
 use core::slice;
 
-use crate::TryReserveError;
 use crate::mapping::Mapping;
 use crate::os::granularity;
+use crate::{TryPushError, TryReserveError};
 
 /// Half of `isize::MAX`: the hard ceiling on the byte capacity of one mapping
 /// view.
@@ -54,7 +54,7 @@ impl<T> RingBuf<T> {
     /// Creates an empty buffer without allocating.
     ///
     /// Its capacity is zero, or `usize::MAX` for zero-sized elements.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             mapping: Mapping::empty(),
             start: 0,
@@ -98,19 +98,19 @@ impl<T> RingBuf<T> {
 
     /// Returns the number of readable elements.
     #[inline]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.len
     }
 
     /// Returns the number of elements the buffer can hold without growing.
     #[inline]
-    pub fn capacity(&self) -> usize {
+    pub const fn capacity(&self) -> usize {
         self.mapping.len()
     }
 
     /// Returns `true` if the buffer contains no readable elements.
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
@@ -118,7 +118,7 @@ impl<T> RingBuf<T> {
     ///
     /// A buffer with zero capacity is both empty and full.
     #[inline]
-    pub fn is_full(&self) -> bool {
+    pub const fn is_full(&self) -> bool {
         self.len == self.mapping.len()
     }
 
@@ -341,56 +341,36 @@ impl<T> RingBuf<T> {
 
     /// Appends `value` to the back of the buffer, growing if it is full.
     ///
-    /// Returns a mutable reference to the stored element. If growing fails, the
-    /// buffer is left unchanged and `value` is returned as the error.
-    pub fn try_push_back(&mut self, value: T) -> Result<&mut T, T> {
+    /// Returns a mutable reference to the stored element.
+    ///
+    /// # Errors
+    ///
+    /// If growing fails, the buffer is unchanged. [`TryPushError`] contains
+    /// the original value and the reason the reservation failed.
+    pub fn try_push_back(&mut self, value: T) -> Result<&mut T, TryPushError<T>> {
         if self.is_full() {
-            if Self::SIZE == 0 {
-                // A ZST buffer is full exactly at `len == usize::MAX`, so
-                // there is no spare capacity to grow into and the length add
-                // would overflow. Report it through the `Result`, as promised,
-                // rather than panicking. Only `unsafe set_len` can get here.
-                #[cfg(debug_assertions)]
-                self.debug_assert_invariants();
-                return Err(value);
-            }
-            if self.try_reserve(1).is_err() {
-                #[cfg(debug_assertions)]
-                self.debug_assert_invariants();
-                return Err(value);
+            if let Err(error) = self.try_reserve(1) {
+                return Err(TryPushError { value, error });
             }
         }
-        self.push_back(value);
-        Ok(self
-            .as_mut_slice()
-            .last_mut()
-            .expect("try_push_back stores one element"))
+        Ok(self.push_back_mut(value))
     }
 
     /// Prepends `value` to the front of the buffer, growing if it is full.
     ///
-    /// Returns a mutable reference to the stored element. If growing fails, the
-    /// buffer is left unchanged and `value` is returned as the error.
-    pub fn try_push_front(&mut self, value: T) -> Result<&mut T, T> {
+    /// Returns a mutable reference to the stored element.
+    ///
+    /// # Errors
+    ///
+    /// If growing fails, the buffer is unchanged. [`TryPushError`] contains
+    /// the original value and the reason the reservation failed.
+    pub fn try_push_front(&mut self, value: T) -> Result<&mut T, TryPushError<T>> {
         if self.is_full() {
-            if Self::SIZE == 0 {
-                // As in `try_push_back`: a full ZST buffer cannot grow and the
-                // length add would overflow.
-                #[cfg(debug_assertions)]
-                self.debug_assert_invariants();
-                return Err(value);
-            }
-            if self.try_reserve(1).is_err() {
-                #[cfg(debug_assertions)]
-                self.debug_assert_invariants();
-                return Err(value);
+            if let Err(error) = self.try_reserve(1) {
+                return Err(TryPushError { value, error });
             }
         }
-        self.push_front(value);
-        Ok(self
-            .as_mut_slice()
-            .first_mut()
-            .expect("try_push_front stores one element"))
+        Ok(self.push_front_mut(value))
     }
 
     /// Appends `value` to the back without ever allocating.
@@ -403,11 +383,7 @@ impl<T> RingBuf<T> {
             self.debug_assert_invariants();
             return Err(value);
         }
-        self.push_back(value);
-        Ok(self
-            .as_mut_slice()
-            .last_mut()
-            .expect("within-capacity push stores one element"))
+        Ok(self.push_back_mut(value))
     }
 
     /// Prepends `value` to the front without ever allocating.
@@ -420,11 +396,7 @@ impl<T> RingBuf<T> {
             self.debug_assert_invariants();
             return Err(value);
         }
-        self.push_front(value);
-        Ok(self
-            .as_mut_slice()
-            .first_mut()
-            .expect("within-capacity push stores one element"))
+        Ok(self.push_front_mut(value))
     }
 
     /// Removes and returns the front element, or `None` if the buffer is
@@ -2378,10 +2350,7 @@ mod tests {
     fn try_reserve_overflow_is_an_error() {
         let mut b = RingBuf::<u8>::new();
         let err = b.try_reserve(usize::MAX).unwrap_err();
-        assert!(matches!(
-            err.kind,
-            crate::error::TryReserveErrorKind::CapacityOverflow
-        ));
+        assert_eq!(err.kind(), crate::TryReserveErrorKind::CapacityOverflow);
         assert!(b.is_empty());
         assert_eq!(b.capacity(), 0);
     }

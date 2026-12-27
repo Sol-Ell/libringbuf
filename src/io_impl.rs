@@ -2,8 +2,7 @@
 
 use std::io::{self, BufRead, IoSlice, IoSliceMut, Read, Write};
 
-use crate::error::{AllocError, TryReserveErrorKind};
-use crate::{RingBuf, TryReserveError};
+use crate::{RingBuf, TryReserveError, TryReserveErrorKind};
 
 /// Reads consume bytes from the front. An empty buffer returns `Ok(0)`.
 impl Read for RingBuf<u8> {
@@ -79,11 +78,14 @@ impl Write for RingBuf<u8> {
 }
 
 fn reserve_error(err: TryReserveError) -> io::Error {
-    match err.kind {
+    match err.kind() {
         TryReserveErrorKind::CapacityOverflow => io::ErrorKind::InvalidInput.into(),
-        TryReserveErrorKind::Allocation(AllocError::Os(code)) => io::Error::from_raw_os_error(code),
-        TryReserveErrorKind::Allocation(AllocError::Unsupported)
-        | TryReserveErrorKind::Unsupported
-        | TryReserveErrorKind::UnsupportedElement => io::ErrorKind::Unsupported.into(),
+        TryReserveErrorKind::Allocation => err
+            .raw_os_error()
+            .map(io::Error::from_raw_os_error)
+            .unwrap_or_else(|| io::ErrorKind::OutOfMemory.into()),
+        TryReserveErrorKind::UnsupportedPlatform | TryReserveErrorKind::UnsupportedAlignment => {
+            io::ErrorKind::Unsupported.into()
+        }
     }
 }
