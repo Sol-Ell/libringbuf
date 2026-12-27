@@ -5,14 +5,16 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 description = "Double-mapped ring buffer whose readable and spare regions are each one contiguous slice"
+documentation = "https://docs.rs/libringbuf"
 readme = "README.md"
 keywords = ["ring-buffer", "mmap", "zero-copy", "buffer"]
 categories = ["memory-management", "network-programming"]
 include = [
     "src/**/*",
-    "Cargo.toml",
-    "README.md",
-    "LICENSE-*",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE-*",
+    "tests/**/*.rs",
     "benches/**/*",
     "examples/**/*",
 ]

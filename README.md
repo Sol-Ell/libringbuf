@@ -18,8 +18,8 @@ The collection surface is familiar: push and pop at both ends, indexing,
 `truncate_front`, and iterators. Slice operations are available through
 `Deref`/`DerefMut`.
 
-The main benefits are one-span reads and writes, O(1) front and back
-operations, no copy-to-front fallback, and support for any `T`, including
+The main benefits are one-span reads and writes, amortized O(1) pushes and
+pops at both ends, no copy-to-front fallback, and support for any `T`, including
 `Drop` types and zero-sized types. The main costs are two times the virtual
 address space, one backing allocation per buffer, the platform and fork
 restrictions, a capacity that may exceed the request, an alignment limit for
@@ -27,12 +27,11 @@ some element types, and a single-owner design rather than a concurrent queue.
 
 ## Install
 
-`libringbuf` is not published on crates.io yet, so use a path dependency for
-now:
+Add `libringbuf` to your `Cargo.toml`.
 
 ```toml
 [dependencies]
-libringbuf = { path = "../libringbuf" }
+libringbuf = "0.1"
 ```
 
 The optional integrations are off by default:
@@ -45,7 +44,7 @@ The optional integrations are off by default:
 
 ```toml
 [dependencies]
-libringbuf = { path = "../libringbuf", features = ["bytes", "serde", "zeroize"] }
+libringbuf = { version = "0.1", features = ["bytes", "serde", "zeroize"] }
 ```
 
 ## Quick start
@@ -114,17 +113,15 @@ child.
 
 | Platform | Status |
 | --- | --- |
-| Linux | Supported; runtime-tested |
+| Linux | Supported; native CI tests |
 | Android | Supported; compile-checked |
-| macOS | Supported; compile-checked |
+| macOS | Supported; native CI tests |
 | FreeBSD | Supported; compile-checked |
 | NetBSD / OpenBSD / DragonFly BSD | Supported |
-| Windows 10 1803+ / Server 2016+ | Supported; compile-checked |
+| Windows 10 1803+ / Server 2016+ | Supported; native CI tests |
 
-Only Linux is runtime-tested here; macOS, Windows, Android, and FreeBSD are
-compile-checked in CI, and the remaining BSDs are supported but not compiled in
-CI. Unsupported targets, including wasm, iOS/tvOS/watchOS, and bare metal, are
-rejected at compile time.
+NetBSD, OpenBSD, and DragonFly BSD have no CI coverage. Unsupported targets,
+including wasm, iOS/tvOS/watchOS, and bare metal, are rejected at compile time.
 
 The library is `#![no_std]` and uses `core` plus platform support code. Tests
 and benchmarks use `std`.
