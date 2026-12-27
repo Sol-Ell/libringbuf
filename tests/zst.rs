@@ -75,6 +75,17 @@ fn zst_reserve_and_shrink_are_no_ops() {
 }
 
 #[test]
+fn zst_reservations_check_length_overflow() {
+    let mut b = RingBuf::new();
+    b.push_back(());
+    assert!(b.try_reserve(usize::MAX - 1).is_ok());
+    assert!(b.try_reserve_exact(usize::MAX - 1).is_ok());
+    assert!(b.try_reserve(usize::MAX).is_err());
+    assert!(b.try_reserve_exact(usize::MAX).is_err());
+    assert_eq!(b.len(), 1);
+}
+
+#[test]
 fn zst_spare_capacity_and_set_len_track_counts() {
     let mut b: RingBuf<Zst> = RingBuf::new();
     assert_eq!(b.spare_capacity_mut().len(), usize::MAX);

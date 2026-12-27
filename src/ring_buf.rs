@@ -1485,7 +1485,7 @@ impl<T> RingBuf<T> {
     /// Ensures capacity for at least `additional` more elements.
     ///
     /// May reserve more than requested. Does nothing if the capacity is already
-    /// sufficient, and is a no-op for zero-sized element types.
+    /// sufficient. Zero-sized types only require a length overflow check.
     ///
     /// # Panics
     ///
@@ -1503,8 +1503,7 @@ impl<T> RingBuf<T> {
     /// error instead of panicking.
     ///
     /// May reserve more than requested. Does nothing if the capacity is already
-    /// sufficient, and is a no-op for zero-sized element types. On failure the
-    /// previous contents and capacity are unchanged.
+    /// sufficient. Zero-sized types only require a length overflow check.
     ///
     /// # Errors
     ///
@@ -1520,8 +1519,8 @@ impl<T> RingBuf<T> {
     /// Ensures capacity for at least `additional` more elements, asking for the
     /// minimum capacity required.
     ///
-    /// The resulting capacity may still be larger than `len + additional`. It
-    /// is a no-op for zero-sized element types.
+    /// The resulting capacity may still be larger than `len + additional`.
+    /// Zero-sized types only require a length overflow check.
     ///
     /// # Panics
     ///
@@ -1538,9 +1537,9 @@ impl<T> RingBuf<T> {
     /// Ensures capacity for at least `additional` more elements, asking for the
     /// minimum capacity required and returning an error instead of panicking.
     ///
-    /// The resulting capacity may still be larger than `len + additional`. It
-    /// is a no-op for zero-sized element types. On failure the previous
-    /// contents and capacity are unchanged.
+    /// The resulting capacity may still be larger than `len + additional`.
+    /// Zero-sized types only require a length overflow check. On failure the
+    /// previous contents and capacity are unchanged.
     ///
     /// # Errors
     ///
@@ -2046,13 +2045,12 @@ impl<T> RingBuf<T> {
     #[cold]
     #[inline(never)]
     fn try_reserve_impl(&mut self, additional: usize, exact: bool) -> Result<(), TryReserveError> {
-        if Self::SIZE == 0 {
-            return Ok(());
-        }
         let needed = self
             .len
             .checked_add(additional)
             .ok_or_else(TryReserveError::capacity_overflow)?;
+        // For zero-sized types capacity is usize::MAX, so this always succeeds
+        // once the length check has passed.
         if needed <= self.mapping.len() {
             return Ok(());
         }

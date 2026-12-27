@@ -28,19 +28,21 @@ impl bytes::Buf for RingBuf<u8> {
 // agree on the amount of writable memory. `remaining_mut` is exactly the spare
 // capacity, `chunk_mut` is exactly that spare region as one `UninitSlice`, and
 // `advance_mut` publishes at most the spare capacity (panicking otherwise). The
-// buffer never grows. The returned memory is mapped and zero-filled, but it is
-// exposed as uninitialized memory, so callers that write less than they advance
-// cannot make the buffer read uninitialized bytes as `u8`.
+// buffer never grows through this trait. The caller must initialize each byte
+// before publishing it with `advance_mut`.
 unsafe impl bytes::BufMut for RingBuf<u8> {
     fn remaining_mut(&self) -> usize {
         self.capacity() - self.len()
     }
 
     unsafe fn advance_mut(&mut self, cnt: usize) {
+        assert!(
+            cnt <= self.remaining_mut(),
+            "cannot advance past remaining mutable capacity"
+        );
         let new_len = self.len() + cnt;
-        // SAFETY: `BufMut::advance_mut` requires `cnt <= remaining_mut()`, so
-        // the caller has initialized the first `cnt` bytes of `chunk_mut`, and
-        // `new_len <= capacity()`. `set_len` publishes exactly those bytes.
+        // SAFETY: the bounds check guarantees that the addition fits and
+        // `new_len <= capacity()`. The caller initialized the first `cnt` bytes.
         unsafe { self.set_len(new_len) };
     }
 
@@ -132,12 +134,14 @@ mod tests {
     fn buf_mut_advance_past_remaining_panics() {
         let g = RingBuf::<u8>::capacity_granularity();
         let mut b = RingBuf::<u8>::with_capacity(g);
+        b.put_slice(b"x");
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: the call is expected to panic; violating the `BufMut`
-            // contract is exactly what this test exercises.
-            unsafe { b.advance_mut(g + 1) }
+            // SAFETY: this implementation rejects oversized counts before
+            // publishing any bytes, even if len + cnt would wrap in release.
+            unsafe { b.advance_mut(usize::MAX) }
         }));
         assert!(got.is_err());
+        assert_eq!(b.as_slice(), b"x");
     }
 
     #[test]
