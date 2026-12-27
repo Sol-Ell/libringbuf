@@ -57,6 +57,31 @@ fn different_sizes_allocate_and_preserve_order() {
 }
 
 #[test]
+fn widening_map_visits_elements_from_front_to_back() {
+    let mut b = RingBuf::new();
+    b.extend_from_slice(&[10u8, 20, 30]);
+    let mut sum = 0u32;
+    let out = b.map(|x| {
+        sum += u32::from(x);
+        sum
+    });
+    assert_eq!(out.as_slice(), &[10, 30, 60]);
+}
+
+#[test]
+fn widening_map_handles_overlapping_input_when_destination_is_full() {
+    let mut b = RingBuf::<[u8; 3]>::with_capacity(1);
+    let len = b.capacity() * 3 / 4;
+    for i in 0..len {
+        b.push_back([i as u8, (i >> 8) as u8, 0]);
+    }
+    let out = b.map(|[lo, hi, _]| u32::from_le_bytes([lo, hi, 0, 0]));
+    assert!(out.is_full());
+    assert_eq!(out.len(), len);
+    assert!(out.iter().copied().eq((0..len).map(|i| i as u16 as u32)));
+}
+
+#[test]
 fn empty_different_size_map_returns_empty() {
     let b = RingBuf::<u8>::new();
     let out: RingBuf<u64> = b.map(u64::from);
@@ -313,9 +338,9 @@ fn grow_relocation_panic_drops_both_sides_once() {
         });
     }));
     assert!(result.is_err());
-    // Every S8 reaches the closure: converted tail 5,4, current 3, guard prefix 0,1,2.
+    // The closure consumes 0 through 3. The guard drops the unread 4 and 5.
     assert_eq!(S8_DROPS.with(Cell::get), 6);
-    assert_eq!(S16_DROPS.with(Cell::get), 2); // converted suffix 4,5
+    assert_eq!(S16_DROPS.with(Cell::get), 3); // converted prefix 0,1,2
 }
 
 struct T(u8, Arc<AtomicUsize>);
