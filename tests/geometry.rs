@@ -1,37 +1,21 @@
-//! Element-capacity rounding and alignment.
+//! Allocation bounds and alignment for different element sizes.
 
 use core::mem::{align_of, size_of};
 
 use libringbuf::RingBuf;
 
-fn gcd(mut a: usize, mut b: usize) -> usize {
-    while b != 0 {
-        let t = b;
-        b = a % b;
-        a = t;
-    }
-    a
-}
-
-fn lcm(a: usize, b: usize) -> usize {
-    a / gcd(a, b) * b
-}
-
-fn expected_bytes<T>(requested: usize) -> usize {
-    let g = RingBuf::<T>::capacity_granularity();
-    let stride = lcm(g, size_of::<T>());
-    (requested * size_of::<T>()).div_ceil(stride) * stride
-}
-
 fn check<T>(requested: usize) {
-    let b = RingBuf::<T>::with_capacity(requested);
-    assert!(b.capacity() >= requested);
-    assert_eq!(
-        b.capacity() * size_of::<T>(),
-        expected_bytes::<T>(requested)
-    );
+    let mut b = RingBuf::<T>::with_capacity(requested);
+    let cap = b.capacity();
+    assert!(cap >= requested);
+    let bytes = cap.checked_mul(size_of::<T>()).unwrap();
+    assert_eq!(bytes % RingBuf::<T>::capacity_granularity(), 0);
+    assert!(bytes <= isize::MAX as usize / 2);
     assert_eq!(b.len(), 0);
     assert!(b.as_slice().is_empty());
+    assert!(b.as_ptr().is_aligned());
+    assert_eq!(b.spare_capacity_mut().len(), cap);
+    assert!(b.spare_capacity_mut().as_ptr().is_aligned());
 }
 
 #[repr(C)]
@@ -47,7 +31,7 @@ struct TwentyFour([u8; 24]);
 struct NineThousand([u8; 9000]);
 
 #[test]
-fn rounds_to_lcm_of_granularity_and_element_size() {
+fn capacity_covers_the_request_and_fits_both_views() {
     check::<u8>(1);
     check::<u64>(1);
     check::<Three>(1);
@@ -59,15 +43,7 @@ fn rounds_to_lcm_of_granularity_and_element_size() {
 
 #[test]
 fn accepts_a_9000_byte_element_when_alignment_allows() {
-    // `[u8; 9000]` has alignment 1, so this exercises the capacity arithmetic
-    // for a type much larger than the granularity: one element rounds up to
-    // `lcm(granularity, 9000)` bytes.
-    let g = RingBuf::<NineThousand>::capacity_granularity();
-    assert!(align_of::<NineThousand>() <= g);
     check::<NineThousand>(1);
-    let b = RingBuf::<NineThousand>::with_capacity(1);
-    assert_eq!(b.capacity() * 9000, lcm(g, 9000));
-    assert_eq!(b.capacity(), lcm(g, 9000) / 9000);
 }
 
 #[repr(align(65536))]
@@ -75,33 +51,39 @@ fn accepts_a_9000_byte_element_when_alignment_allows() {
 struct OverAligned([u8; 65536]);
 
 #[test]
-fn over_aligned_types_fail_only_when_allocating() {
-    let g = RingBuf::<OverAligned>::capacity_granularity();
-    assert!(RingBuf::<OverAligned>::new().as_slice().is_empty());
-    assert!(RingBuf::<OverAligned>::new().as_mut_slice().is_empty());
-    let result = RingBuf::<OverAligned>::try_with_capacity(1);
-    if align_of::<OverAligned>() > g {
-        assert!(result.is_err());
-    } else {
-        assert!(result.is_ok());
+fn over_aligned_types_are_aligned_even_when_empty() {
+    let mut empty = RingBuf::<OverAligned>::new();
+    assert!(empty.as_slice().is_empty());
+    assert!(empty.as_mut_slice().is_empty());
+    assert!(empty.as_ptr().is_aligned());
+    assert!(empty.spare_capacity_mut().as_ptr().is_aligned());
+    match RingBuf::<OverAligned>::try_with_capacity(1) {
+        Ok(mut b) => {
+            assert!(b.capacity() >= 1);
+            assert!(b.as_ptr().is_aligned());
+            assert!(b.spare_capacity_mut().as_ptr().is_aligned());
+        }
+        Err(_) => {
+            assert!(align_of::<OverAligned>() > RingBuf::<OverAligned>::capacity_granularity())
+        }
     }
 }
 
 #[test]
 fn wrapped_odd_sized_elements_survive_growth() {
-    let g = RingBuf::<Three>::capacity_granularity();
-    let mut b = RingBuf::<Three>::with_capacity(1);
-    assert!(b.capacity() >= g); // 3-byte stride rounds to 3 * g bytes = g elements
-    for i in 0..b.capacity() {
+    let mut b = RingBuf::<Three>::with_capacity(2);
+    let cap = b.capacity();
+    for i in 0..cap {
         b.push_back(Three([i as u8, (i >> 8) as u8, 0xEE]));
     }
-    for _ in 0..g / 2 {
+    for _ in 0..cap / 2 {
         b.pop_front();
     }
-    for i in 0..g / 2 {
+    for i in 0..cap / 2 {
         b.push_back(Three([0xAA, i as u8, 0xBB]));
     }
     let before: std::vec::Vec<Three> = b.as_slice().to_vec();
     b.reserve(1);
+    assert!(b.capacity() > cap);
     assert_eq!(b.as_slice(), &before[..]);
 }

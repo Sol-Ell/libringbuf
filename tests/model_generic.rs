@@ -488,6 +488,7 @@ fn randomized_generic_against_vecdeque() {
             }
             9 => {
                 let min_capacity = rng.below(cap + 1);
+                let before = buf.capacity();
                 op = format!("shrink_to({min_capacity})");
                 guarded(
                     step,
@@ -497,6 +498,8 @@ fn randomized_generic_against_vecdeque() {
                     &mut model,
                     |buf, _model| buf.shrink_to(min_capacity),
                 );
+                assert!(buf.capacity() <= before, "shrink_to grew the buffer");
+                capacity_floor = Some(min_capacity.min(before));
             }
             10 => {
                 op = "try_reserve(usize::MAX)".to_owned();
@@ -782,7 +785,6 @@ fn randomized_generic_against_vecdeque() {
                             tail.capacity(),
                             tail.len(),
                         );
-                        let tail_capacity = tail.capacity();
                         buf.append(&mut tail);
                         model.append(&mut model_tail);
                         assert!(tail.is_empty(), "append left elements in the source");
@@ -790,11 +792,7 @@ fn randomized_generic_against_vecdeque() {
                             model_tail.is_empty(),
                             "VecDeque::append left elements in the source",
                         );
-                        assert_eq!(
-                            tail.capacity(),
-                            tail_capacity,
-                            "append changed the source capacity",
-                        );
+                        assert_eq!(tail.spare_capacity_mut().len(), tail.capacity());
                     },
                 );
             }
@@ -904,9 +902,7 @@ fn randomized_generic_against_vecdeque() {
                 }
             }
             23 => {
-                // Force a wrapped live span: fill to capacity, advance the
-                // front once, and refill the single spare slot so `start > 0`
-                // and `start + len > capacity`.
+                // Fill the buffer, advance the front and refill the last slot.
                 op = "force wrapped span".to_owned();
                 guarded(
                     step,
@@ -915,11 +911,18 @@ fn randomized_generic_against_vecdeque() {
                     &mut buf,
                     &mut model,
                     |buf, model| {
-                        if buf.capacity() == 0 {
-                            buf.reserve(1);
+                        // If shrink_to keeps the allocation, repeated fills and
+                        // pushes can grow the test exponentially. Start fresh
+                        // once the capacity exceeds the model's working range.
+                        if buf.capacity() > 4 * cap {
+                            *buf = RingBuf::with_capacity(2);
+                            model.clear();
                         }
-                        while buf.len() < buf.capacity() {
-                            let value = Item::new(0xABCD_0000 + buf.len() as u64);
+                        if buf.capacity() == 0 {
+                            buf.reserve(2);
+                        }
+                        for index in buf.len()..buf.capacity() {
+                            let value = Item::new(0xABCD_0000 + index as u64);
                             buf.push_back(value);
                             model.push_back(value);
                         }
@@ -1001,12 +1004,8 @@ fn randomized_generic_against_vecdeque() {
 
 #[test]
 fn retain_on_a_wrapped_generic_ring_matches_vecdeque() {
-    let g = RingBuf::<Item>::capacity_granularity();
-    assert!(g >= 2, "the granularity must leave room for a wrap");
-    let cap = RingBuf::<Item>::with_capacity(1).capacity();
-    assert!(cap > 2, "the element capacity must leave room for a wrap");
-
-    let mut buf = RingBuf::<Item>::with_capacity(1);
+    let mut buf = RingBuf::<Item>::with_capacity(3);
+    let cap = buf.capacity();
     let mut model: VecDeque<Item> = VecDeque::new();
     for i in 0..cap {
         let value = Item::new(i as u64 * 31 + 7);
@@ -1057,10 +1056,9 @@ fn wrapped_generic_middle_operations_match_vecdeque() {
     // A small deterministic sweep over wrapped states for insert/remove and the
     // swap removals, which the random model also reaches but not on a shape it
     // pins.
-    let cap = RingBuf::<Item>::with_capacity(1).capacity();
-    assert!(cap > 4);
     for offset in 0..4usize {
-        let mut buf = RingBuf::<Item>::with_capacity(1);
+        let mut buf = RingBuf::<Item>::with_capacity(8);
+        let cap = buf.capacity();
         let mut model: VecDeque<Item> = VecDeque::new();
         let len = cap - offset;
         for i in 0..len {

@@ -463,6 +463,7 @@ fn randomized_against_vecdeque() {
             }
             9 => {
                 let min_capacity = rng.below(g);
+                let before = buf.capacity();
                 op = format!("shrink_to({min_capacity})");
                 guarded(
                     step,
@@ -472,6 +473,8 @@ fn randomized_against_vecdeque() {
                     &mut model,
                     |buf, _model| buf.shrink_to(min_capacity),
                 );
+                assert!(buf.capacity() <= before, "shrink_to grew the buffer");
+                capacity_floor = Some(min_capacity.min(before));
             }
             10 => {
                 op = "try_reserve(usize::MAX)".to_owned();
@@ -759,7 +762,6 @@ fn randomized_against_vecdeque() {
                             tail.capacity(),
                             tail.len(),
                         );
-                        let tail_capacity = tail.capacity();
                         buf.append(&mut tail);
                         model.append(&mut model_tail);
                         assert!(tail.is_empty(), "append left elements in the source");
@@ -767,11 +769,7 @@ fn randomized_against_vecdeque() {
                             model_tail.is_empty(),
                             "VecDeque::append left elements in the source",
                         );
-                        assert_eq!(
-                            tail.capacity(),
-                            tail_capacity,
-                            "append changed the source capacity",
-                        );
+                        assert_eq!(tail.spare_capacity_mut().len(), tail.capacity());
                     },
                 );
             }
@@ -942,9 +940,21 @@ fn every_reachable_start_len_boundary() {
         g > 0 && g.is_power_of_two(),
         "invalid capacity granularity {g}"
     );
-    let cap = 4 * g;
+    let mut b = U8RingBuf::with_capacity(4 * g);
+    let cap = b.capacity();
+    assert!(cap >= 4 * g);
     let pat = |i: usize| (i % 251) as u8;
-    let starts = [0usize, 1, g / 2, g, g - 1];
+    let starts = [
+        0usize,
+        1,
+        g / 2,
+        g - 1,
+        g,
+        cap - g,
+        cap - g + 1,
+        cap - g / 2,
+        cap - 1,
+    ];
     let lens = [0usize, 1, g / 2, g - 1, g, cap - g, cap - 1, cap];
     let initial: Vec<u8> = (0..cap).map(pat).collect();
 
@@ -954,14 +964,14 @@ fn every_reachable_start_len_boundary() {
     let mut saw_start_plus_len_gt_cap = false;
 
     for &start in &starts {
-        for &len in &lens {
+        for len in lens.into_iter().chain([cap - start]) {
             assert!(
                 start < cap && len <= cap,
                 "invalid sweep point: start = {start}, len = {len}, cap = {cap}",
             );
 
-            let mut b = U8RingBuf::with_capacity(cap);
-            assert_eq!(b.capacity(), cap, "with_capacity({cap}) rounded down");
+            b.clear();
+            assert_eq!(b.capacity(), cap);
             for (i, slot) in b.spare_capacity_mut().iter_mut().enumerate() {
                 slot.write(pat(i));
             }
@@ -977,39 +987,26 @@ fn every_reachable_start_len_boundary() {
             for _ in 0..start {
                 assert!(b.pop_front().is_some());
             }
-            let current = b.len();
-            if len > current {
-                // SAFETY: the initial fill initialized every physical slot, so
-                // the newly published suffix already holds valid bytes.
+            if len > b.len() {
+                // Freed slots may contain anything. Initialize the wrapped
+                // suffix explicitly before publishing it.
+                let extra = len - b.len();
+                for (i, slot) in b.spare_capacity_mut()[..extra].iter_mut().enumerate() {
+                    slot.write(pat(i));
+                }
+                // SAFETY: the loop filled every new slot and len <= cap.
                 unsafe { b.set_len(len) };
             } else {
-                for _ in 0..(current - len) {
-                    assert!(b.pop_front().is_some());
-                }
+                b.truncate(len);
             }
 
             assert_eq!(b.len(), len, "start = {start}, len = {len}");
-            // `pop_front` advances the start when shortening, while `set_len`
-            // growth keeps it. Derive the resulting start from those public
-            // contracts. When the target length exceeds the current one, the
-            // initial fill already initialized the newly published suffix and
-            // the requested start survives.
-            let final_start = if len > current {
-                start
-            } else {
-                (start + (current - len)) % cap
-            };
-            // The initial fill wrote `pat(physical_index)` everywhere, and
-            // neither `pop_front` nor `set_len` writes data, so the readable
-            // bytes must be the physical pattern starting at the final start.
-            let expected: Vec<u8> = (0..len).map(|i| pat((final_start + i) % cap)).collect();
+            let expected: Vec<u8> = (0..len).map(|i| pat((start + i) % cap)).collect();
             let before: Vec<u8> = b.as_slice().to_vec();
             assert_contents_eq(
                 &before,
                 &expected,
-                &format!(
-                    "readable span at start = {start}, len = {len}, final_start = {final_start}",
-                ),
+                &format!("readable span at start = {start}, len = {len}"),
             );
 
             let spare = b.spare_capacity_mut().len();
@@ -1020,9 +1017,7 @@ fn every_reachable_start_len_boundary() {
             assert_contents_eq(
                 b.as_slice(),
                 &before,
-                &format!(
-                    "readable/spare overlap at start = {start}, len = {len}, final_start = {final_start}",
-                ),
+                &format!("readable/spare overlap at start = {start}, len = {len}"),
             );
 
             // Publishing the whole spare span must produce exactly the old
@@ -1039,14 +1034,12 @@ fn every_reachable_start_len_boundary() {
             assert_contents_eq(
                 &b.as_slice()[..len],
                 &expected,
-                &format!(
-                    "full readable prefix at start = {start}, len = {len}, final_start = {final_start}",
-                ),
+                &format!("full readable prefix at start = {start}, len = {len}"),
             );
             if let Some(index) = b.as_slice()[len..].iter().position(|&byte| byte != 0xEE) {
                 panic!(
                     "published spare byte at logical index {} is {:#04x}, expected 0xee \
-                     (start = {start}, len = {len}, final_start = {final_start})",
+                     (start = {start}, len = {len})",
                     len + index,
                     b.as_slice()[len + index],
                 );
@@ -1058,7 +1051,7 @@ fn every_reachable_start_len_boundary() {
             if len == cap {
                 saw_full = true;
             }
-            match (final_start + len).cmp(&cap) {
+            match (start + len).cmp(&cap) {
                 std::cmp::Ordering::Equal => saw_start_plus_len_eq_cap = true,
                 std::cmp::Ordering::Greater => saw_start_plus_len_gt_cap = true,
                 std::cmp::Ordering::Less => {}

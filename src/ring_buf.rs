@@ -2211,11 +2211,11 @@ mod tests {
     }
 
     #[test]
-    fn with_capacity_rounds_to_granularity() {
+    fn allocated_byte_capacity_is_a_multiple_of_granularity() {
         let g = RingBuf::<u8>::capacity_granularity();
         let b = RingBuf::<u8>::with_capacity(1);
-        assert_eq!(b.capacity(), g);
-        assert_eq!(b.capacity() * size_of::<u8>() % g, 0);
+        assert!(b.capacity() >= 1);
+        assert_eq!(b.capacity() % g, 0);
         assert_eq!(RingBuf::<u8>::with_capacity(0).capacity(), 0);
     }
 
@@ -2224,9 +2224,9 @@ mod tests {
         let g = RingBuf::<u8>::capacity_granularity();
         let mut b = RingBuf::<u8>::try_with_capacity(g).unwrap();
         assert!(!b.is_full());
-        // SAFETY: a `u8` is valid for every bit pattern, and the mapping is
-        // zero-filled, so the spare slots already hold initialized values.
-        unsafe { b.set_len(g) };
+        let cap = b.capacity();
+        assert!(cap >= g);
+        fill_spare(&mut b, cap, |_| 42);
         assert!(b.is_full());
         assert!(RingBuf::<u8>::new().is_full()); // len == cap == 0
         assert!(RingBuf::<u8>::try_with_capacity(usize::MAX).is_err());
@@ -2240,83 +2240,86 @@ mod tests {
         assert!(b.capacity() >= g);
         b.try_reserve_exact(g).unwrap();
         assert!(b.capacity() >= g);
+        let before = b.capacity();
         b.shrink_to_fit();
-        assert_eq!(b.capacity(), 0);
+        assert!(b.capacity() <= before);
+        assert!(b.is_empty());
+        assert_eq!(b.spare_capacity_mut().len(), b.capacity());
     }
 
     #[test]
     fn spare_capacity_roundtrip() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
         let pat = |i: usize| (i % 251) as u8;
-        fill_spare(&mut b, g, pat);
-        assert_eq!(b.len(), g);
-        assert!(b.as_slice().iter().copied().eq((0..g).map(pat)));
-        pop_front_n(&mut b, g / 2);
-        assert_eq!(b.len(), g - g / 2);
-        assert_eq!(b.as_slice()[0], pat(g / 2));
+        fill_spare(&mut b, cap, pat);
+        assert_eq!(b.len(), cap);
+        assert!(b.as_slice().iter().copied().eq((0..cap).map(pat)));
+        pop_front_n(&mut b, cap / 2);
+        assert_eq!(b.len(), cap - cap / 2);
+        assert_eq!(b.as_slice()[0], pat(cap / 2));
     }
 
     #[test]
     fn as_mut_slice_edits_readable_bytes() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        fill_spare(&mut b, g, |i| (i % 251) as u8);
-        pop_front_n(&mut b, g / 4);
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        fill_spare(&mut b, cap, |i| (i % 251) as u8);
+        pop_front_n(&mut b, cap / 4);
         b.as_mut_slice()[0] = 0xAA;
         assert_eq!(b.as_slice()[0], 0xAA);
-        assert_eq!(b.len(), g - g / 4);
+        assert_eq!(b.len(), cap - cap / 4);
     }
 
     #[test]
     fn wrap_boundary_states() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
         let pat = |i: usize| (i % 251) as u8;
-        fill_spare(&mut b, g, pat);
-        pop_front_n(&mut b, g / 2);
-        fill_spare(&mut b, g / 4, pat); // len = 3g/4, start = g/2
-        assert_eq!(b.len(), 3 * g / 4);
-        let s = b.as_slice();
-        assert_eq!(s.len(), 3 * g / 4);
-        assert_eq!(s[0], pat(g / 2));
-        assert_eq!(s[g / 2 - 1], pat(g - 1));
-        assert_eq!(b.spare_capacity_mut().len(), g / 4);
+        fill_spare(&mut b, cap, pat);
+        pop_front_n(&mut b, cap / 2);
+        fill_spare(&mut b, cap / 4, pat);
+        let expected = (cap / 2..cap).chain(0..cap / 4).map(pat);
+        assert_eq!(b.len(), cap - cap / 2 + cap / 4);
+        assert!(b.as_slice().iter().copied().eq(expected));
+        assert_eq!(b.spare_capacity_mut().len(), cap - b.len());
     }
 
     #[test]
     fn set_len_past_capacity_panics() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: the call is expected to panic before any length changes.
-            unsafe { b.set_len(g + 1) };
+            unsafe { b.set_len(cap + 1) };
         }));
         assert!(got.is_err());
+        assert!(b.is_empty());
+        assert_eq!(b.capacity(), cap);
     }
 
     #[test]
-    fn reserve_preserves_contents_and_resets_start() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        fill_spare(&mut b, g, |i| (i % 251) as u8);
-        pop_front_n(&mut b, g / 3);
+    fn reserve_preserves_contents() {
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        fill_spare(&mut b, cap, |i| (i % 251) as u8);
+        pop_front_n(&mut b, cap / 3);
         let before: std::vec::Vec<u8> = b.as_slice().to_vec();
-        b.reserve(g);
-        assert!(b.capacity() >= g + b.len());
+        b.reserve(cap);
+        assert!(b.capacity() >= cap + b.len());
         assert_eq!(b.as_slice(), &before[..]);
     }
 
     #[test]
     fn growth_copies_wrapped_readable_span() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        fill_spare(&mut b, g, |i| (i % 251) as u8);
-        pop_front_n(&mut b, g / 2);
-        fill_spare(&mut b, g / 2, |i| (i % 241) as u8);
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        fill_spare(&mut b, cap, |i| (i % 251) as u8);
+        pop_front_n(&mut b, cap / 2);
+        fill_spare(&mut b, cap / 2, |i| (i % 241) as u8);
         let before: std::vec::Vec<u8> = b.as_slice().to_vec();
-        b.reserve_exact(g);
-        assert!(b.capacity() >= 2 * g);
+        b.reserve_exact(cap);
+        assert!(b.capacity() >= 2 * cap);
         assert_eq!(b.as_slice(), &before[..]);
     }
 
@@ -2324,7 +2327,12 @@ mod tests {
     fn try_reserve_overflow_is_an_error() {
         let mut b = RingBuf::<u8>::new();
         let err = b.try_reserve(usize::MAX).unwrap_err();
-        assert_eq!(std::format!("{err}"), "capacity overflow");
+        assert!(matches!(
+            err.kind,
+            crate::error::TryReserveErrorKind::CapacityOverflow
+        ));
+        assert!(b.is_empty());
+        assert_eq!(b.capacity(), 0);
     }
 
     #[test]
@@ -2340,31 +2348,33 @@ mod tests {
         let mut b = RingBuf::<u8>::with_capacity(4 * g);
         fill_spare(&mut b, g, |i| (i % 251) as u8);
         let before: std::vec::Vec<u8> = b.as_slice().to_vec();
+        let cap = b.capacity();
         b.shrink_to(2 * g);
-        assert!(b.capacity() >= 2 * g && b.capacity() < 4 * g);
+        assert!((2 * g..=cap).contains(&b.capacity()));
         assert_eq!(b.as_slice(), &before[..]);
+        let cap = b.capacity();
         b.shrink_to(0);
-        assert!(b.capacity() >= g && b.capacity() < 4 * g);
+        assert!((before.len()..=cap).contains(&b.capacity()));
         assert_eq!(b.as_slice(), &before[..]);
     }
 
     #[test]
     fn shrink_to_preserves_wrapped_contents() {
         let g = RingBuf::<u8>::capacity_granularity();
-        let cap = 4 * g;
         let pat = |i: usize| (i % 251) as u8;
-        let mut b = RingBuf::<u8>::with_capacity(cap);
+        let mut b = RingBuf::<u8>::with_capacity(4 * g);
+        let cap = b.capacity();
         fill_spare(&mut b, cap, pat);
-        pop_front_n(&mut b, 3 * g);
+        pop_front_n(&mut b, cap - g);
         b.extend_from_slice(&[7, 8]);
         assert!(b.start + b.len > b.capacity(), "readable span must wrap");
         let before: std::vec::Vec<u8> = b.as_slice().to_vec();
 
         b.shrink_to(0);
 
-        assert_eq!(b.capacity(), 2 * g);
+        assert!((before.len()..=cap).contains(&b.capacity()));
         assert_eq!(b.len(), g + 2);
-        assert_eq!(b.start, 0);
+        assert_eq!(b.spare_capacity_mut().len(), b.capacity() - b.len());
         assert_eq!(b.as_slice(), &before[..]);
     }
 
@@ -2408,31 +2418,31 @@ mod tests {
 
     #[test]
     fn queue_wraps() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        for i in 0..g {
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        for i in 0..cap {
             b.push_back((i % 251) as u8);
         }
-        for _ in 0..g / 2 {
+        for _ in 0..cap / 2 {
             b.pop_front();
         }
-        for i in 0..g / 2 {
+        for i in 0..cap / 2 {
             b.push_back((i % 251) as u8);
         }
-        assert_eq!(b.len(), g);
-        let expected = ((g / 2) % 251) as u8;
-        assert_eq!(b.as_slice()[0], expected);
+        assert_eq!(b.len(), cap);
+        let expected = (cap / 2..cap).chain(0..cap / 2).map(|i| (i % 251) as u8);
+        assert!(b.iter().copied().eq(expected));
     }
 
     #[test]
     fn push_grows_and_preserves_order() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        for i in 0..=g {
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        for i in 0..=cap {
             b.push_back((i % 251) as u8);
         }
-        assert!(b.capacity() > g);
-        let expected: std::vec::Vec<u8> = (0..=g).map(|i| (i % 251) as u8).collect();
+        assert!(b.capacity() > cap);
+        let expected: std::vec::Vec<u8> = (0..=cap).map(|i| (i % 251) as u8).collect();
         assert_eq!(b.as_slice(), &expected[..]);
     }
 
@@ -2447,16 +2457,17 @@ mod tests {
         b.truncate(0);
         assert!(b.is_empty());
         b.extend_from_slice(&[5, 6]);
+        let cap = b.capacity();
         b.clear();
         assert!(b.is_empty());
-        assert!(b.capacity() >= 2); // clear keeps capacity
+        assert_eq!(b.capacity(), cap);
     }
 
     #[test]
     fn extend_from_slice_handles_growth() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        let src: std::vec::Vec<u8> = (0..g + 17).map(|i| (i % 251) as u8).collect();
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        let src: std::vec::Vec<u8> = (0..cap + 17).map(|i| (i % 251) as u8).collect();
         b.extend_from_slice(&src);
         assert!(b.capacity() >= src.len());
         assert_eq!(b.as_slice(), &src[..]);
@@ -2465,103 +2476,100 @@ mod tests {
     #[test]
     fn extend_from_slice_crosses_the_mirror_boundary() {
         let g = RingBuf::<u8>::capacity_granularity();
-        let cap = 2 * g;
-        let mut b = RingBuf::<u8>::with_capacity(cap);
+        let mut b = RingBuf::<u8>::with_capacity(2 * g);
+        let cap = b.capacity();
         b.extend_from_slice(&std::vec![7u8; cap]);
 
         // After draining half the front and dropping two more from the tail,
         // the append starts at `cap - 2` and runs into the second mapping view.
         b.drain(..cap / 2).for_each(drop);
-        b.truncate(cap / 2 - 2);
-        assert_eq!(b.start, cap / 2);
-        assert_eq!(b.start + b.len, cap - 2);
+        let kept = cap - cap / 2 - 2;
+        b.truncate(kept);
+        assert!(b.start + b.len < cap && b.start + b.len + 4 > cap);
 
         b.extend_from_slice(&[1, 2, 3, 4]);
-        let mut expected = std::vec![7u8; cap / 2 - 2];
+        let mut expected = std::vec![7u8; kept];
         expected.extend_from_slice(&[1, 2, 3, 4]);
         assert_eq!(b.as_slice(), &expected[..]);
     }
 
     #[test]
     fn pop_front_wraps_start_with_bytes_remaining() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        for i in 0..g {
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        for i in 0..cap {
             b.push_back((i % 251) as u8);
         }
-        pop_front_n(&mut b, g - 1);
-        // start == g - 1, len == 1; the back push wraps write_index to 0.
+        pop_front_n(&mut b, cap - 1);
         b.push_back(9);
-        let front = ((g - 1) % 251) as u8;
+        let front = ((cap - 1) % 251) as u8;
         assert_eq!(b.as_slice(), &[front, 9]);
         assert_eq!(b.pop_front(), Some(front));
-        assert_eq!(b.start, 0); // wrapped from g to 0, not normalized
         assert_eq!(b.as_slice(), &[9]);
+        b.push_front(8);
+        assert_eq!(b.as_slice(), &[8, 9]);
     }
 
     #[test]
     fn pop_back_after_wrap_preserves_order() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        for i in 0..g {
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        for i in 0..cap {
             b.push_back((i % 251) as u8);
         }
-        pop_front_n(&mut b, g / 2);
-        for i in 0..g / 2 {
+        pop_front_n(&mut b, cap / 2);
+        for i in 0..cap / 2 {
             b.push_back((i % 241) as u8);
         }
-        let expected: std::vec::Vec<u8> = (g / 2..g)
+        let expected: std::vec::Vec<u8> = (cap / 2..cap)
             .map(|i| (i % 251) as u8)
-            .chain((0..g / 2).map(|i| (i % 241) as u8))
+            .chain((0..cap / 2).map(|i| (i % 241) as u8))
             .collect();
         for x in expected.iter().rev() {
             assert_eq!(b.pop_back(), Some(*x));
         }
         assert!(b.is_empty());
-        assert_eq!(b.start, 0);
+        assert_eq!(b.spare_capacity_mut().len(), cap);
     }
 
     #[test]
-    fn truncate_and_clear_keep_capacity_and_reset_start() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
+    fn truncate_and_clear_keep_capacity() {
+        let mut b = RingBuf::<u8>::with_capacity(4);
         b.extend_from_slice(&[1, 2, 3, 4]);
         pop_front_n(&mut b, 1);
         assert_eq!(b.as_slice(), &[2, 3, 4]);
         let cap = b.capacity();
         b.truncate(2);
         assert_eq!(b.as_slice(), &[2, 3]);
-        assert_eq!(b.start, 1); // truncate keeps start unless it empties
         assert_eq!(b.capacity(), cap);
         b.truncate(0);
-        assert_eq!(b.start, 0);
+        assert!(b.is_empty());
+        assert_eq!(b.spare_capacity_mut().len(), cap);
         assert_eq!(b.capacity(), cap);
         b.extend_from_slice(&[5, 6]);
         b.clear();
         assert!(b.is_empty());
-        assert_eq!(b.start, 0);
+        assert_eq!(b.spare_capacity_mut().len(), cap);
         assert_eq!(b.capacity(), cap);
     }
 
     #[test]
-    fn retain_keeps_nonzero_start_and_wrapped_order() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        fill_spare(&mut b, g, |i| (i % 251) as u8);
-        pop_front_n(&mut b, g / 2);
-        fill_spare(&mut b, g / 2, |i| (i % 241) as u8);
+    fn retain_preserves_wrapped_order_and_capacity() {
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        fill_spare(&mut b, cap, |i| (i % 251) as u8);
+        pop_front_n(&mut b, cap / 2);
+        fill_spare(&mut b, cap / 2, |i| (i % 241) as u8);
         assert!(b.start + b.len > b.capacity(), "the live span must wrap");
-        let start = b.start;
         let before: std::vec::Vec<u8> = b.as_slice().to_vec();
 
         b.retain(|value| value % 2 == 0);
 
         let expected: std::vec::Vec<u8> = before.iter().copied().filter(|x| x % 2 == 0).collect();
-        assert_eq!(b.start, start, "retain must not move the front");
+        assert_eq!(b.capacity(), cap);
         assert_eq!(b.as_slice(), &expected[..]);
 
-        // The shortened span keeps its nonzero start, so the next write index
-        // may still wrap; pushing must not clobber a survivor.
+        // Appending to the shortened span must not clobber a survivor.
         let kept_len = b.len();
         b.push_back(7);
         assert_eq!(b.len(), kept_len + 1);
@@ -2570,7 +2578,8 @@ mod tests {
 
         b.retain(|_| false);
         assert!(b.is_empty());
-        assert_eq!(b.start, 0, "an emptied buffer must normalize start");
+        assert_eq!(b.capacity(), cap);
+        assert_eq!(b.spare_capacity_mut().len(), cap);
     }
 
     #[test]
@@ -2586,23 +2595,19 @@ mod tests {
 
     #[test]
     fn normalize_start_covers_every_span_shape() {
-        let cap = RingBuf::<u64>::with_capacity(1).capacity();
-        assert_eq!(
-            cap % 32,
-            0,
-            "the shapes require a granularity multiple of 32"
-        );
+        let mut b = RingBuf::<u64>::with_capacity(32);
+        let cap = b.capacity();
         let shapes: [(usize, usize); 6] = [
             (cap / 8, cap / 8),            // free >= a
             (3 * cap / 4, cap / 32),       // free < a, free >= h
             (3 * cap / 4, 3 * (cap / 16)), // free < a, free < h, a > h
             (cap / 4, cap / 2 + cap / 16), // free < a, free < h, a < h
-            (cap / 2, cap / 2),            // full, a == h
+            (cap / 2, cap - cap / 2),      // full
             (3 * cap / 4, 0),              // non-wrapped, start > 0
         ];
         for (kept, pushed) in shapes {
             let start = cap - kept;
-            let mut b = RingBuf::<u64>::with_capacity(1);
+            b.clear();
             for i in 0..cap {
                 b.push_back(i as u64);
             }

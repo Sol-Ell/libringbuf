@@ -46,8 +46,7 @@ fn set_len_shrinking_leaks_without_dropping() {
 #[should_panic]
 fn set_len_past_capacity_panics() {
     let mut b = RingBuf::<u8>::with_capacity(1);
-    // SAFETY: this call deliberately violates `set_len`'s length contract to
-    // exercise its panic path. The documented assertion fires before any state
-    // changes, and the buffer is not used after the panic.
+    // SAFETY: this regression test relies on the implementation checking the
+    // bound before changing the length or accessing any slot.
     unsafe { b.set_len(b.capacity() + 1) };
 }

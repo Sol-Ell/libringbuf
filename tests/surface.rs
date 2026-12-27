@@ -23,18 +23,18 @@ fn front_back_get_and_iter_follow_logical_order() {
 
 #[test]
 fn try_push_and_within_capacity_variants() {
-    let g = RingBuf::<u8>::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
-    for i in 0..g {
+    let mut b = RingBuf::<u8>::with_capacity(4);
+    let cap = b.capacity();
+    for i in 0..cap {
         b.push_back(i as u8);
     }
-    assert_eq!(b.len(), g);
+    assert_eq!(b.len(), cap);
     assert_eq!(b.try_push_back_within_capacity(9), Err(9));
     assert_eq!(b.try_push_front_within_capacity(8), Err(8));
-    assert_eq!(b.len(), g);
-    assert_eq!(b.capacity(), g);
+    assert!(b.iter().copied().eq((0..cap).map(|i| i as u8)));
+    assert_eq!(b.capacity(), cap);
     assert_eq!(*b.try_push_back(9).unwrap(), 9);
-    assert!(b.capacity() >= g);
+    assert!(b.capacity() > cap);
     assert_eq!(*b.try_push_front(8).unwrap(), 8);
 }
 
@@ -57,8 +57,10 @@ fn split_off_and_append_preserve_order() {
     assert_eq!(b.as_slice(), &[0, 1]);
     assert_eq!(tail.as_slice(), &[2, 3, 4]);
     b.append(&mut tail);
-    assert_eq!(b.as_slice(), &[0, 1, 2, 3, 4]);
     assert!(tail.is_empty());
+    tail.push_back(9);
+    assert_eq!(tail.as_slice(), &[9]);
+    assert_eq!(b.as_slice(), &[0, 1, 2, 3, 4]);
 }
 
 #[test]
@@ -97,42 +99,41 @@ fn front_back_mut_and_iter_mut_follow_logical_order() {
 
 #[test]
 fn push_mut_returns_the_stored_element_and_grows() {
-    let g = RingBuf::<u8>::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
-    for _ in 0..g {
+    let mut b = RingBuf::<u8>::with_capacity(4);
+    let cap = b.capacity();
+    for _ in 0..cap {
         b.push_back(0);
     }
     let front = b.push_front_mut(1);
     *front = 2;
     let back = b.push_back_mut(3);
     *back = 4;
-    assert!(b.capacity() >= g + 2);
+    assert!(b.capacity() >= cap + 2);
     assert_eq!(b.front(), Some(&2));
     assert_eq!(b.back(), Some(&4));
-    assert_eq!(b.len(), g + 2);
+    assert_eq!(b.len(), cap + 2);
 }
 
 #[test]
 fn try_push_within_capacity_never_allocates() {
-    let g = RingBuf::<u8>::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
-    for i in 0..g {
+    let mut b = RingBuf::<u8>::with_capacity(4);
+    let cap = b.capacity();
+    for i in 0..cap {
         b.push_back(i as u8);
     }
-    let capacity = b.capacity();
-    assert_eq!(capacity, g);
+    assert!(b.is_full());
     assert_eq!(b.try_push_back_within_capacity(0xAA), Err(0xAA));
     assert_eq!(b.try_push_front_within_capacity(0xBB), Err(0xBB));
-    assert_eq!(b.len(), g);
-    assert_eq!(b.capacity(), capacity);
+    assert!(b.iter().copied().eq((0..cap).map(|i| i as u8)));
+    assert_eq!(b.capacity(), cap);
 
     // Once slots are free the in-place forms succeed without reallocating.
     b.pop_front();
     b.pop_front();
     assert_eq!(*b.try_push_back_within_capacity(0xAA).unwrap(), 0xAA);
-    assert_eq!(b.capacity(), capacity);
+    assert_eq!(b.capacity(), cap);
     assert_eq!(*b.try_push_front_within_capacity(0xBB).unwrap(), 0xBB);
-    assert_eq!(b.capacity(), capacity);
+    assert_eq!(b.capacity(), cap);
 }
 
 #[test]
@@ -264,13 +265,13 @@ fn prepend_moves_other_to_the_front_and_empties_it() {
     b.extend_from_slice(&[3u8, 4]);
     let mut other = RingBuf::new();
     other.extend_from_slice(&[1u8, 2]);
-    let other_capacity = other.capacity();
 
     b.prepend(&mut other);
 
-    assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
     assert!(other.is_empty());
-    assert_eq!(other.capacity(), other_capacity);
+    other.push_front(9);
+    assert_eq!(other.as_slice(), &[9]);
+    assert_eq!(b.as_slice(), &[1, 2, 3, 4]);
 }
 
 #[test]
@@ -293,8 +294,9 @@ fn prepend_handles_a_wrapped_receiver_and_source() {
     b.push_back(4);
 
     let mut other = RingBuf::<u8>::with_capacity(2 * g);
-    other.extend_from_slice(&vec![1u8; cap / 2]);
-    other.drain(..cap / 4).for_each(drop);
+    let other_cap = other.capacity();
+    other.extend_from_slice(&vec![1u8; other_cap]);
+    other.drain(..3 * other_cap / 4).for_each(drop);
     other.push_back(2);
 
     let mut expected = other.as_slice().to_vec();

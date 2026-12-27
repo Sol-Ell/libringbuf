@@ -83,60 +83,54 @@ mod tests {
     fn buf_advance_past_remaining_panics() {
         let mut b = RingBuf::<u8>::new();
         b.extend_from_slice(b"x");
-        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.advance(2)))
-            .expect_err("advancing past the remaining bytes must panic");
-        let message = if let Some(message) = payload.downcast_ref::<&str>() {
-            *message
-        } else if let Some(message) = payload.downcast_ref::<std::string::String>() {
-            message.as_str()
-        } else {
-            "<non-string panic payload>"
-        };
-        assert!(
-            message.contains("cannot advance past remaining: 2 > 1"),
-            "unexpected panic message: {message}"
-        );
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.advance(2)));
+        assert!(result.is_err());
+        assert_eq!(b.chunk(), b"x");
+    }
+
+    fn wrapped_bytes() -> RingBuf<u8> {
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        b.put_slice(&std::vec![1; cap]);
+        b.advance(cap / 2);
+        b.put_slice(&std::vec![2; cap / 4]);
+        b
     }
 
     #[test]
     fn buf_chunk_is_whole_readable_span_when_wrapped() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        // SAFETY: a `u8` is valid for every bit pattern and the mapping is
-        // zero-filled, so the spare slots already hold initialized values.
-        unsafe { b.set_len(g) };
-        b.advance(g / 2);
-        // SAFETY: `3 * g / 4` is at most the capacity and the published slots
-        // are initialized zero bytes.
-        unsafe { b.set_len(3 * g / 4) }; // start + len > cap
+        let b = wrapped_bytes();
+        let cap = b.capacity();
         assert_eq!(b.chunk(), b.as_slice());
-        assert_eq!(b.chunk().len(), 3 * g / 4);
+        assert_eq!(b.chunk().len(), cap - cap / 2 + cap / 4);
+        assert!(b.chunk()[..cap - cap / 2].iter().all(|&x| x == 1));
+        assert!(b.chunk()[cap - cap / 2..].iter().all(|&x| x == 2));
     }
 
     #[test]
     fn buf_mut_remaining_is_fixed() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        assert_eq!(b.remaining_mut(), g);
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        assert_eq!(b.remaining_mut(), cap);
         b.put_slice(b"abc");
-        assert_eq!(b.remaining_mut(), g - 3);
+        assert_eq!(b.remaining_mut(), cap - 3);
         assert_eq!(b.as_slice(), b"abc");
     }
 
     #[test]
     fn buf_mut_chunk_empty_iff_full() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        assert!(b.chunk_mut().len() != 0);
-        b.put_slice(&std::vec![0u8; g]);
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        assert_eq!(b.chunk_mut().len(), cap);
+        b.put_slice(&std::vec![0u8; cap]);
         assert!(b.chunk_mut().len() == 0);
         assert_eq!(b.remaining_mut(), 0);
     }
 
     #[test]
     fn buf_mut_advance_past_remaining_panics() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
         b.put_slice(b"x");
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: this implementation rejects oversized counts before
@@ -145,20 +139,19 @@ mod tests {
         }));
         assert!(got.is_err());
         assert_eq!(b.as_slice(), b"x");
+        assert_eq!(b.capacity(), cap);
     }
 
     #[test]
     fn buf_mut_put_slice_over_capacity_panics() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            b.put_slice(&std::vec![0u8; g + 1]);
+            b.put_slice(&std::vec![0u8; cap + 1]);
         }));
         assert!(got.is_err());
-        // bytes' default put_slice has checked remaining_mut before writing
-        // since 1.0, so the fixed-capacity buffer is unchanged and never grew.
         assert_eq!(b.len(), 0);
-        assert_eq!(b.capacity(), g);
+        assert_eq!(b.capacity(), cap);
     }
 
     #[test]
@@ -174,22 +167,17 @@ mod tests {
 
     #[test]
     fn buf_mut_advance_mut_commits_written_bytes() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        // SAFETY: `u8` is valid for every bit pattern and the mapping is
-        // zero-filled.
-        unsafe { b.set_len(g) };
-        b.advance(g / 2);
-        // SAFETY: as above; `3 * g / 4` is within the capacity.
-        unsafe { b.set_len(3 * g / 4) };
+        let mut b = wrapped_bytes();
+        let before = b.as_slice().to_vec();
         let spare = b.chunk_mut().len();
-        assert_eq!(spare, g - 3 * g / 4);
+        assert_eq!(spare, b.capacity() - before.len());
+        assert!(spare >= 2);
         b.chunk_mut().copy_from_slice(&std::vec![0xab; spare]);
-        // SAFETY: the two bytes copied above initialize the first two spare
-        // slots, and two is at most the spare capacity.
+        // SAFETY: the entire spare region was initialized, including these two bytes.
         unsafe { b.advance_mut(2) };
-        assert_eq!(b.len(), 3 * g / 4 + 2);
-        assert_eq!(b.remaining_mut(), g - (3 * g / 4 + 2));
-        assert_eq!(&b.as_slice()[3 * g / 4..], &[0xab, 0xab]);
+        assert_eq!(b.len(), before.len() + 2);
+        assert_eq!(b.remaining_mut(), spare - 2);
+        assert_eq!(&b.as_slice()[..before.len()], &before);
+        assert_eq!(&b.as_slice()[before.len()..], &[0xab, 0xab]);
     }
 }

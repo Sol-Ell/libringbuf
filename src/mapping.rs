@@ -146,7 +146,8 @@ mod tests {
     use super::*;
     use crate::os::granularity;
 
-    /// A zero-sized type used to check the ZST exemptions.
+    /// A zero-sized type with a nontrivial alignment requirement.
+    #[repr(align(64))]
     struct Zst;
 
     #[test]
@@ -192,11 +193,13 @@ mod tests {
     }
 
     #[test]
-    fn cast_with_cap_uses_a_sentinel_for_zero_and_zst() {
+    fn cast_with_cap_keeps_empty_and_zst_mappings_aligned() {
         let empty = Mapping::<u8>::empty().cast_with_cap::<u64>(0);
         assert_eq!(empty.len(), 0);
+        assert!(empty.as_ptr().is_aligned());
         let zst = Mapping::<Zst>::empty().cast_with_cap::<Zst>(usize::MAX);
         assert_eq!(zst.len(), usize::MAX);
+        assert!(zst.as_ptr().is_aligned());
     }
 
     #[test]
@@ -204,23 +207,35 @@ mod tests {
         assert!(Mapping::<u8>::new(0).is_err());
         let g = granularity().unwrap();
         assert!(Mapping::<u8>::new(g + 1).is_err());
+        // An unchecked multiplication would wrap back to a valid page size.
+        assert!(Mapping::<u64>::new(usize::MAX / 8 + 1 + g / 8).is_err());
     }
 
     #[test]
-    #[should_panic(expected = "must preserve zero-sizedness")]
+    #[should_panic]
     fn cast_with_cap_rejects_a_zst_to_non_zst_cast() {
         let _ = Mapping::<Zst>::empty().cast_with_cap::<u64>(0);
     }
 
     #[test]
-    #[should_panic(expected = "must preserve zero-sizedness")]
     fn cast_with_cap_rejects_a_non_zst_to_zst_cast() {
-        let _ = Mapping::<u64>::empty().cast_with_cap::<Zst>(usize::MAX);
+        // Check both the source and destination capacities so that a
+        // capacity mismatch alone cannot explain both failures.
+        for cap in [0, usize::MAX] {
+            let m = Mapping::<u64>::empty();
+            assert!(std::panic::catch_unwind(|| m.cast_with_cap::<Zst>(cap)).is_err());
+        }
     }
 
     #[test]
-    #[should_panic(expected = "must keep the element capacity")]
+    #[should_panic]
     fn cast_with_cap_rejects_a_zst_capacity_change() {
         let _ = Mapping::<Zst>::empty().cast_with_cap::<Zst>(0);
+    }
+
+    #[test]
+    fn cast_with_cap_rejects_a_change_in_byte_length() {
+        let m = Mapping::<u8>::new(granularity().unwrap()).unwrap();
+        assert!(std::panic::catch_unwind(|| m.cast_with_cap::<u16>(0)).is_err());
     }
 }

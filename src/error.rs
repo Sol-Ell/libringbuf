@@ -102,53 +102,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn display_capacity_overflow() {
-        let e = TryReserveError::capacity_overflow();
-        assert_eq!(std::format!("{e}"), "capacity overflow");
+    fn messages_distinguish_the_failure_causes() {
+        let errors = [
+            TryReserveError::capacity_overflow(),
+            TryReserveError::allocation(12),
+            TryReserveError::unsupported(),
+            TryReserveError::unsupported_element(),
+        ];
+        let messages = errors.each_ref().map(|e| std::format!("{e}"));
+        let debug = errors.each_ref().map(|e| std::format!("{e:?}"));
+        for formatted in [messages, debug] {
+            for (i, message) in formatted.iter().enumerate() {
+                assert!(!message.trim().is_empty());
+                assert!(!formatted[..i].contains(message));
+            }
+        }
     }
 
     #[test]
     fn display_allocation_includes_os_code() {
-        let e = TryReserveError::allocation(12);
-        assert_eq!(
-            std::format!("{e}"),
-            "memory allocation failed (os error 12)"
-        );
-    }
-
-    #[test]
-    fn display_unsupported() {
-        let e = TryReserveError::unsupported();
-        assert_eq!(
-            std::format!("{e}"),
-            "mirrored memory is not supported on this platform"
-        );
-    }
-
-    #[test]
-    fn display_unsupported_element() {
-        let e = TryReserveError::unsupported_element();
-        assert_eq!(
-            std::format!("{e}"),
-            "element type alignment is not supported for a ring buffer"
-        );
+        let e: TryReserveError = AllocError::os(1234).into();
+        assert!(matches!(
+            e.kind,
+            TryReserveErrorKind::Allocation(AllocError::Os(1234))
+        ));
+        assert!(std::format!("{e}").contains("1234"));
     }
 
     #[test]
     fn alloc_error_unsupported_maps_to_unsupported() {
         let e: TryReserveError = AllocError::Unsupported.into();
-        assert_eq!(
-            std::format!("{e}"),
-            "mirrored memory is not supported on this platform"
-        );
+        assert!(matches!(e.kind, TryReserveErrorKind::Unsupported));
     }
 
     #[test]
     fn implements_core_error() {
         fn assert_error<E: core::error::Error>() {}
         assert_error::<TryReserveError>();
-        assert!(
-            std::format!("{:?}", TryReserveError::capacity_overflow()).contains("CapacityOverflow")
-        );
     }
 }

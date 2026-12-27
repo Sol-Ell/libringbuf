@@ -106,26 +106,57 @@ fn drain_partial_consumption_drops_the_rest() {
 }
 
 #[test]
-fn forgotten_drain_leaks_but_keeps_the_buffer_consistent() {
-    let mut b = RingBuf::<u8>::new();
-    b.extend_from_slice(&[0, 1, 2, 3]);
-    let d = b.drain(1..3);
-    std::mem::forget(d);
-    assert_eq!(b.as_slice(), &[0, 3]);
+fn forgotten_drain_keeps_the_buffer_usable() {
+    use std::cell::Cell;
+
+    struct Item<'a>(usize, &'a [Cell<usize>; 5]);
+    impl Drop for Item<'_> {
+        fn drop(&mut self) {
+            let count = &self.1[self.0];
+            count.set(count.get() + 1);
+        }
+    }
+
+    for take_one in [false, true] {
+        let drops = [const { Cell::new(0) }; 5];
+        let mut b: RingBuf<_> = (0..4).map(|id| Item(id, &drops)).collect();
+        let cap = b.capacity();
+        let mut drain = b.drain(1..3);
+        if take_one {
+            let item = drain.next().unwrap();
+            assert_eq!(item.0, 1);
+            drop(item);
+        }
+        std::mem::forget(drain);
+
+        // Forgetting may leak elements. Any survivors must be in order and
+        // disjoint from the removed range, even if a value was already yielded.
+        assert_eq!(b.capacity(), cap);
+        let mut ids: Vec<_> = b.iter().map(|item| item.0).collect();
+        assert!(matches!(ids.as_slice(), [] | [0] | [3] | [0, 3]));
+        b.push_back(Item(4, &drops));
+        ids.push(4);
+        assert!(b.iter().map(|item| item.0).eq(ids.iter().copied()));
+        drop(b);
+        for (id, count) in drops.iter().enumerate() {
+            assert!(count.get() <= 1, "double drop of item {id}");
+            if ids.contains(&id) || (take_one && id == 1) {
+                assert_eq!(count.get(), 1);
+            }
+        }
+    }
 }
 
 #[test]
 fn middle_drain_on_a_wrapped_ring_preserves_order() {
-    let g = RingBuf::<u8>::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
-    b.extend_from_slice(&vec![0u8; g]);
-    for _ in 0..g / 2 {
-        b.pop_front();
-    }
-    b.extend_from_slice(&vec![1u8; g / 2]); // wrapped
-    let removed: Vec<u8> = b.drain(g / 4..3 * g / 4).collect();
-    assert_eq!(removed.len(), g / 2);
-    assert_eq!(b.len(), g / 2);
-    assert_eq!(b.as_slice()[0], 0);
-    assert_eq!(b.as_slice()[g / 2 - 1], 1);
+    let mut b = RingBuf::with_capacity(8);
+    let cap = b.capacity();
+    b.extend(0..cap);
+    drop(b.drain(..cap / 2));
+    b.extend(cap..cap + cap / 2);
+    let range = cap / 4..3 * cap / 4;
+    let mut expected: Vec<_> = (cap / 2..cap + cap / 2).collect();
+    let removed: Vec<_> = b.drain(range.clone()).collect();
+    assert_eq!(removed, expected.drain(range).collect::<Vec<_>>());
+    assert_eq!(b.as_slice(), expected);
 }

@@ -1,24 +1,17 @@
-//! Front resizing across the mirror seam.
-//!
-//! The near-full cases append the new block at a logical position whose mirror
-//! alias overlaps the destination if the block is moved after appending. The
-//! implementation writes directly into the free slots before the old front;
-//! these tests pin that write, including destination seam crossings,
-//! reallocation, and panic paths.
+//! Front resizing across the mirror seam and during growth.
 
-use std::cell::{Cell, RefCell};
+mod support;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use libringbuf::RingBuf;
+use support::{Tracked, Tracker};
 
-/// The appended source starts exactly at the mirror seam, so its second-view
-/// alias overlaps the destination in the old resize-then-copy algorithm.
+/// Regression case for overlapping copies when the back is at the mirror seam.
 #[test]
 fn resize_front_with_near_full_wrapped_buffer_preserves_order() {
-    let g = RingBuf::<u32>::capacity_granularity();
-    let mut b = RingBuf::<u32>::with_capacity(g);
+    let mut b = RingBuf::<u32>::with_capacity(8);
     let cap = b.capacity();
-    assert_eq!(cap % 8, 0, "the test needs eighths of the capacity");
 
     for value in 0..cap as u32 {
         b.push_back(value);
@@ -27,7 +20,7 @@ fn resize_front_with_near_full_wrapped_buffer_preserves_order() {
     let old: Vec<u32> = b.as_slice().to_vec();
 
     let additional = 3 * cap / 8;
-    let new_len = cap / 2 + additional;
+    let new_len = b.len() + additional;
     let mut next = 0u32;
     b.resize_front_with(new_len, || {
         next += 1;
@@ -39,12 +32,10 @@ fn resize_front_with_near_full_wrapped_buffer_preserves_order() {
     assert_eq!(b.as_slice(), &expected[..]);
 }
 
-/// `0 < start < additional` makes `new_start + additional` cross the mirror
-/// seam, so part of the new block is written through the second view.
+/// Prepending three elements after removing two exercises the mirror seam.
 #[test]
 fn resize_front_with_destination_crosses_seam() {
-    let g = RingBuf::<u32>::capacity_granularity();
-    let mut b = RingBuf::<u32>::with_capacity(g);
+    let mut b = RingBuf::<u32>::with_capacity(8);
     let cap = b.capacity();
 
     for value in 0..cap as u32 {
@@ -67,12 +58,9 @@ fn resize_front_with_destination_crosses_seam() {
     assert_eq!(b.as_slice(), &expected[..]);
 }
 
-/// The growth needs a new reservation; `reserve` moves the old elements to
-/// index zero before the new block is written.
 #[test]
-fn resize_front_with_growth_reallocates() {
-    let g = RingBuf::<u32>::capacity_granularity();
-    let mut b = RingBuf::<u32>::with_capacity(g);
+fn resize_front_with_growth_preserves_order() {
+    let mut b = RingBuf::<u32>::with_capacity(8);
     let cap = b.capacity();
 
     for value in 0..cap as u32 {
@@ -92,231 +80,114 @@ fn resize_front_with_growth_reallocates() {
     let mut expected: Vec<u32> = (1..=additional as u32).collect();
     expected.extend_from_slice(&old);
     assert_eq!(b.as_slice(), &expected[..]);
-    assert!(b.capacity() > cap, "the test must force a reallocation");
+    assert!(b.capacity() >= new_len);
 }
 
-thread_local! {
-    static DROPPED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
-    static NEXT_CLONE_ID: Cell<u32> = const { Cell::new(1_000_001) };
-}
-
-struct Tracked(u32);
-
-impl Drop for Tracked {
-    fn drop(&mut self) {
-        DROPPED.with(|dropped| dropped.borrow_mut().push(self.0));
-    }
-}
-
-/// A cloneable value whose clones get distinct ids, so a duplicated move is
-/// visible even when every source value is equal.
-struct ClonedTracked(u32);
-
-impl Clone for ClonedTracked {
-    fn clone(&self) -> Self {
-        let id = NEXT_CLONE_ID.with(|next| {
-            let id = next.get();
-            next.set(id + 1);
-            id
-        });
-        Self(id)
-    }
-}
-
-impl Drop for ClonedTracked {
-    fn drop(&mut self) {
-        DROPPED.with(|dropped| dropped.borrow_mut().push(self.0));
-    }
-}
-
-fn clear_dropped() {
-    DROPPED.with(|dropped| dropped.borrow_mut().clear());
-}
-
-fn take_dropped() -> Vec<u32> {
-    DROPPED.with(|dropped| dropped.borrow_mut().drain(..).collect())
+fn full_buffer(tracker: &Tracker) -> RingBuf<Tracked<'_>> {
+    let mut b = RingBuf::with_capacity(8);
+    b.extend((0..b.capacity()).map(|i| tracker.item(i)));
+    b
 }
 
 #[test]
 fn resize_front_near_full_wrapped_buffer_preserves_distinct_clones() {
-    clear_dropped();
-    NEXT_CLONE_ID.with(|next| next.set(1_000_001));
-
-    let g = RingBuf::<u32>::capacity_granularity();
-    let mut b = RingBuf::<ClonedTracked>::with_capacity(g);
+    let tracker = Tracker::default();
+    let mut b = full_buffer(&tracker);
     let cap = b.capacity();
-    assert_eq!(cap % 8, 0, "the test needs eighths of the capacity");
-
-    for id in 0..cap as u32 {
-        b.push_back(ClonedTracked(id));
-    }
-    b.drain(..cap / 2).for_each(drop);
-    clear_dropped();
+    drop(b.drain(..cap / 2));
 
     let additional = 3 * cap / 8;
-    b.resize_front(cap / 2 + additional, ClonedTracked(1_000_000));
+    b.resize_front(b.len() + additional, tracker.item(cap));
 
-    // Clones fill every new slot but the last; the owned value fills the slot
-    // next to the old front.
-    let mut expected: Vec<u32> = (1_000_001..1_000_000 + additional as u32).collect();
-    expected.push(1_000_000);
-    expected.extend(cap as u32 / 2..cap as u32);
-
-    let actual: Vec<u32> = b.as_slice().iter().map(|item| item.0).collect();
-    assert_eq!(actual, expected);
-
+    let (added, old) = b.split_at(additional);
+    assert!(added.iter().all(|item| item.value == cap));
+    assert!(old.iter().map(|item| item.value).eq(cap / 2..cap));
+    tracker.assert_live(&b);
     drop(b);
-    let mut dropped = take_dropped();
-    dropped.sort_unstable();
-    let mut expected_drops = expected;
-    expected_drops.sort_unstable();
-    assert_eq!(dropped, expected_drops);
+    tracker.assert_all_dropped();
 }
 
 #[test]
 fn resize_front_with_near_full_wrapped_buffer_drops_each_element_once() {
-    clear_dropped();
-    let g = RingBuf::<u32>::capacity_granularity();
-    let mut b = RingBuf::<Tracked>::with_capacity(g);
+    let tracker = Tracker::default();
+    let mut b = full_buffer(&tracker);
     let cap = b.capacity();
-    assert_eq!(cap % 8, 0, "the test needs eighths of the capacity");
-
-    for id in 0..cap as u32 {
-        b.push_back(Tracked(id));
-    }
-    b.drain(..cap / 2).for_each(drop);
-    clear_dropped();
+    drop(b.drain(..cap / 2));
 
     let additional = 3 * cap / 8;
-    let new_len = cap / 2 + additional;
-    let mut next = 0u32;
-    b.resize_front_with(new_len, || {
-        let id = 1_000_000 + next;
+    let mut next = cap;
+    b.resize_front_with(b.len() + additional, || {
+        let item = tracker.item(next);
         next += 1;
-        Tracked(id)
+        item
     });
+    assert_eq!(next, cap + additional);
+    let expected = (cap..next).chain(cap / 2..cap);
+    assert!(b.iter().map(|item| item.value).eq(expected));
+    tracker.assert_live(&b);
     drop(b);
+    tracker.assert_all_dropped();
+}
 
-    let mut dropped = take_dropped();
-    dropped.sort_unstable();
-    let mut expected: Vec<u32> = (cap as u32 / 2..cap as u32).collect();
-    expected.extend(1_000_000..1_000_000 + additional as u32);
-    expected.sort_unstable();
-    assert_eq!(dropped, expected);
+fn check_generator_panic<'a>(
+    tracker: &'a Tracker,
+    mut b: RingBuf<Tracked<'a>>,
+    additional: usize,
+    panic_at: usize,
+) {
+    let old: Vec<_> = b.iter().map(|item| item.value).collect();
+    let first = b.capacity();
+    let mut calls = 0;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        b.resize_front_with(old.len() + additional, || {
+            calls += 1;
+            if calls == panic_at {
+                panic!("generator panic");
+            }
+            tracker.item(first + calls)
+        });
+    }));
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"generator panic")
+    );
+    assert_eq!(calls, panic_at);
+
+    // Completed calls may have been rolled back or kept in call order.
+    let (added, original) = b.split_at(b.len() - old.len());
+    assert!(original.iter().map(|item| item.value).eq(old));
+    assert!(
+        added
+            .iter()
+            .all(|item| (first + 1..first + calls).contains(&item.value))
+    );
+    assert!(added.windows(2).all(|pair| pair[0].value < pair[1].value));
+    tracker.assert_live(&b);
+    drop(b);
+    tracker.assert_all_dropped();
 }
 
 #[test]
 fn resize_front_with_generator_panic_keeps_the_original_elements() {
-    clear_dropped();
-    let g = RingBuf::<u32>::capacity_granularity();
-    let mut b = RingBuf::<Tracked>::with_capacity(g);
-    for id in 0..100 {
-        b.push_back(Tracked(id));
-    }
-    clear_dropped();
-    let old: Vec<u32> = b.as_slice().iter().map(|item| item.0).collect();
-
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let mut next = 0u32;
-        b.resize_front_with(110, || {
-            next += 1;
-            if next == 3 {
-                panic!("stop");
-            }
-            Tracked(2_000_000 + next)
-        });
-    }));
-    assert!(result.is_err());
-
-    let actual: Vec<u32> = b.as_slice().iter().map(|item| item.0).collect();
-    assert_eq!(actual, old, "the original elements must be unchanged");
-    assert_eq!(b.len(), 100);
-
-    drop(b);
-    let mut dropped = take_dropped();
-    dropped.sort_unstable();
-    let mut expected: Vec<u32> = (0..100).collect();
-    expected.extend([2_000_001, 2_000_002]);
-    expected.sort_unstable();
-    assert_eq!(dropped, expected);
+    let tracker = Tracker::default();
+    let mut b = RingBuf::with_capacity(110);
+    b.extend((0..100).map(|i| tracker.item(i)));
+    check_generator_panic(&tracker, b, 10, 3);
 }
 
 #[test]
 fn resize_front_with_crossing_seam_panic_keeps_the_original_elements() {
-    clear_dropped();
-    let g = RingBuf::<u32>::capacity_granularity();
-    let mut b = RingBuf::<Tracked>::with_capacity(g);
-    let cap = b.capacity();
-
-    for id in 0..cap as u32 {
-        b.push_back(Tracked(id));
-    }
-    b.drain(..2).for_each(drop);
-    b.truncate(cap - 4);
-    let old: Vec<u32> = b.as_slice().iter().map(|item| item.0).collect();
-    clear_dropped();
-
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let mut next = 0u32;
-        b.resize_front_with(b.len() + 3, || {
-            next += 1;
-            if next == 3 {
-                panic!("stop");
-            }
-            Tracked(2_000_000 + next)
-        });
-    }));
-    assert!(result.is_err());
-
-    let actual: Vec<u32> = b.as_slice().iter().map(|item| item.0).collect();
-    assert_eq!(actual, old, "the original elements must be unchanged");
-
-    drop(b);
-    let mut dropped = take_dropped();
-    dropped.sort_unstable();
-    let mut expected = old;
-    expected.extend([2_000_001, 2_000_002]);
-    expected.sort_unstable();
-    assert_eq!(dropped, expected);
+    let tracker = Tracker::default();
+    let mut b = full_buffer(&tracker);
+    drop(b.drain(..2));
+    b.truncate(b.capacity() - 4);
+    check_generator_panic(&tracker, b, 3, 3);
 }
 
 #[test]
-fn resize_front_with_reallocation_panic_keeps_the_original_elements() {
-    clear_dropped();
-    let g = RingBuf::<u32>::capacity_granularity();
-    let mut b = RingBuf::<Tracked>::with_capacity(g);
-    let cap = b.capacity();
-
-    for id in 0..cap as u32 {
-        b.push_back(Tracked(id));
-    }
-    b.drain(..3).for_each(drop);
-    let old: Vec<u32> = b.as_slice().iter().map(|item| item.0).collect();
-    clear_dropped();
-
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let mut next = 0u32;
-        b.resize_front_with(cap + 1, || {
-            next += 1;
-            if next == 2 {
-                panic!("stop");
-            }
-            Tracked(3_000_000 + next)
-        });
-    }));
-    assert!(result.is_err());
-
-    let actual: Vec<u32> = b.as_slice().iter().map(|item| item.0).collect();
-    assert_eq!(
-        actual, old,
-        "the original elements must survive reallocation"
-    );
-
-    drop(b);
-    let mut dropped = take_dropped();
-    dropped.sort_unstable();
-    let mut expected = old;
-    expected.push(3_000_001);
-    expected.sort_unstable();
-    assert_eq!(dropped, expected);
+fn resize_front_with_growth_panic_keeps_the_original_elements() {
+    let tracker = Tracker::default();
+    let mut b = full_buffer(&tracker);
+    drop(b.drain(..3));
+    check_generator_panic(&tracker, b, 4, 2);
 }

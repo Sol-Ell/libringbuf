@@ -143,20 +143,20 @@ mod tests {
 
     #[test]
     fn drains_wrapped_buffer_in_order() {
-        let g = RingBuf::<u8>::capacity_granularity();
-        let mut b = RingBuf::<u8>::with_capacity(g);
-        for i in 0..g {
+        let mut b = RingBuf::<u8>::with_capacity(8);
+        let cap = b.capacity();
+        for i in 0..cap {
             b.push_back((i % 251) as u8);
         }
-        for _ in 0..g / 2 {
+        for _ in 0..cap / 2 {
             b.pop_front();
         }
-        for i in 0..g / 2 {
+        for i in 0..cap / 2 {
             b.push_back((i % 241) as u8);
         }
-        let expected: std::vec::Vec<u8> = (g / 2..g)
+        let expected: std::vec::Vec<u8> = (cap / 2..cap)
             .map(|i| (i % 251) as u8)
-            .chain((0..g / 2).map(|i| (i % 241) as u8))
+            .chain((0..cap / 2).map(|i| (i % 241) as u8))
             .collect();
         let got: std::vec::Vec<u8> = b.into_iter().collect();
         assert_eq!(got, expected);

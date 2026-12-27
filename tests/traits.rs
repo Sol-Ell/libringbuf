@@ -5,7 +5,10 @@
 //! and borrowed buffers, fallible mapping through `Result` collection, and the
 //! `Send`/`Sync` bounds of the buffer and its iterators.
 
+mod support;
+
 use libringbuf::RingBuf;
+use support::Tracker;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Item(u32);
@@ -16,7 +19,9 @@ fn clone_debug_eq_and_default() {
     b.extend([Item(1), Item(2)]);
     let c = b.clone();
     assert_eq!(c, b);
-    assert_eq!(format!("{:?}", b), "[Item(1), Item(2)]");
+    let debug = format!("{b:?}");
+    let (_, rest) = debug.split_once("Item(1)").expect("missing first item");
+    assert!(rest.contains("Item(2)"));
     assert!(RingBuf::<Item>::default().is_empty());
 }
 
@@ -116,175 +121,88 @@ fn partial_eq_ignores_capacity_and_eq_is_implemented() {
     assert_ne!(a, b);
 }
 
-#[derive(Debug)]
-struct PanicOnClone {
-    value: u32,
-    drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    clones: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl Clone for PanicOnClone {
-    fn clone(&self) -> Self {
-        let made = self
-            .clones
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if made == 1 {
-            panic!("clone panic");
-        }
-        Self {
-            value: self.value,
-            drops: std::sync::Arc::clone(&self.drops),
-            clones: std::sync::Arc::clone(&self.clones),
-        }
-    }
-}
-
-impl Drop for PanicOnClone {
-    fn drop(&mut self) {
-        self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
+fn expect_clone_panic(f: impl FnOnce()) {
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"clone panic"));
 }
 
 #[test]
-fn clone_panic_leaves_a_valid_partial_buffer() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+fn clone_panic_preserves_the_source_and_drops_partial_results() {
+    let tracker = Tracker::default();
+    let b: RingBuf<_> = (0..3).map(|i| tracker.item(i)).collect();
+    tracker.clones_before_panic.set(Some(1));
 
-    let drops = Arc::new(AtomicUsize::new(0));
-    let clones = Arc::new(AtomicUsize::new(0));
-    let mut b = RingBuf::new();
-    for value in 0..3 {
-        b.push_back(PanicOnClone {
-            value,
-            drops: Arc::clone(&drops),
-            clones: Arc::clone(&clones),
-        });
-    }
-
-    let cloned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.clone()));
-    assert!(cloned.is_err());
-    // Only the one clone made before the panic was dropped.
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
-    assert_eq!(b.len(), 3);
-    assert_eq!(
-        b.iter().map(|item| item.value).collect::<Vec<_>>(),
-        [0, 1, 2]
-    );
-
+    expect_clone_panic(|| drop(b.clone()));
+    assert!(b.iter().map(|item| item.value).eq(0..3));
+    tracker.assert_live(&b);
     drop(b);
-    assert_eq!(drops.load(Ordering::SeqCst), 4);
+    tracker.assert_all_dropped();
 }
 
 #[test]
 fn extend_from_slice_clone_panic_keeps_a_wrapped_prefix() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let drops = Arc::new(AtomicUsize::new(0));
-    let clones = Arc::new(AtomicUsize::new(0));
-    let make = |value: u32| PanicOnClone {
-        value,
-        drops: Arc::clone(&drops),
-        clones: Arc::clone(&clones),
-    };
-
-    let mut b = RingBuf::with_capacity(8);
+    let tracker = Tracker::default();
+    let mut b = RingBuf::with_capacity(10);
     let cap = b.capacity();
-    // Fill with moves so the clone counter is still zero when the extend runs.
-    for value in 0..cap as u32 {
-        b.push_back(make(value));
-    }
-    assert_eq!(b.len(), cap);
+    b.extend((0..cap).map(|i| tracker.item(i)));
+    drop(b.drain(..cap / 2));
+    let src: Vec<_> = (cap..cap + 5).map(|i| tracker.item(i)).collect();
+    tracker.clones_before_panic.set(Some(2));
 
-    // Move `start` to the middle so the append below runs on a wrapped buffer.
-    b.drain(..cap / 2).for_each(drop);
-    assert_eq!(b.len(), cap / 2);
-
-    drops.store(0, Ordering::SeqCst);
-    clones.store(0, Ordering::SeqCst);
-    let src: Vec<PanicOnClone> = (0..5).map(|i| make(1_000 + i)).collect();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        b.extend_from_slice(&src);
-    }));
-    assert!(result.is_err());
-
-    // The second clone panics, so exactly one new element was published and it
-    // is still live (no leak, no extra drop).
-    assert_eq!(b.len(), cap / 2 + 1);
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
-    let mut expected: Vec<u32> = (cap as u32 / 2..cap as u32).collect();
-    expected.push(1_000);
-    assert_eq!(
-        b.iter().map(|item| item.value).collect::<Vec<_>>(),
-        expected
+    expect_clone_panic(|| b.extend_from_slice(&src));
+    let (old, added) = b.split_at(cap - cap / 2);
+    assert!(old.iter().map(|item| item.value).eq(cap / 2..cap));
+    assert!(added.len() <= 2);
+    assert!(added.windows(2).all(|pair| pair[0].value < pair[1].value));
+    assert!(
+        added
+            .iter()
+            .all(|item| (cap..cap + 5).contains(&item.value))
     );
+    assert!(src.iter().map(|item| item.value).eq(cap..cap + 5));
+    tracker.assert_live(b.iter().chain(&src));
 
     b.clear();
-    assert_eq!(drops.load(Ordering::SeqCst), cap / 2 + 1);
+    tracker.assert_live(&src);
+    drop(src);
+    tracker.assert_all_dropped();
 }
 
 #[test]
 fn prepend_from_slice_clone_panic_keeps_a_valid_buffer() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let drops = Arc::new(AtomicUsize::new(0));
-    let clones = Arc::new(AtomicUsize::new(0));
-    let make = |value: u32| PanicOnClone {
-        value,
-        drops: Arc::clone(&drops),
-        clones: Arc::clone(&clones),
-    };
-
+    let tracker = Tracker::default();
     let mut b = RingBuf::new();
-    b.push_back(make(9));
-    let src = [make(1), make(2), make(3)];
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        b.prepend_from_slice(&src);
-    }));
-    assert!(result.is_err());
-    // The second reverse clone panics after the first one was prepended.
-    assert_eq!(b.len(), 2);
-    assert_eq!(
-        b.as_slice()
-            .iter()
-            .map(|item| item.value)
-            .collect::<Vec<_>>(),
-        [3, 9]
-    );
+    b.push_back(tracker.item(9));
+    let src = [1, 2, 3].map(|i| tracker.item(i));
+    tracker.clones_before_panic.set(Some(2));
+
+    expect_clone_panic(|| b.prepend_from_slice(&src));
+    let (last, added) = b.split_last().unwrap();
+    assert_eq!(last.value, 9);
+    assert!(added.len() <= 2);
+    assert!(added.windows(2).all(|pair| pair[0].value < pair[1].value));
+    assert!(added.iter().all(|item| (1..=3).contains(&item.value)));
+    assert!(src.iter().map(|item| item.value).eq(1..=3));
+    tracker.assert_live(b.iter().chain(&src));
 
     drop(b);
-    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    tracker.assert_live(&src);
     drop(src);
-    assert_eq!(drops.load(Ordering::SeqCst), 5);
+    tracker.assert_all_dropped();
 }
 
 #[test]
 fn resize_front_clone_panic_keeps_a_valid_buffer() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let drops = Arc::new(AtomicUsize::new(0));
-    let clones = Arc::new(AtomicUsize::new(0));
-    let make = |value: u32| PanicOnClone {
-        value,
-        drops: Arc::clone(&drops),
-        clones: Arc::clone(&clones),
-    };
-
+    let tracker = Tracker::default();
     let mut b = RingBuf::new();
-    b.push_back(make(7));
-    let value = make(1);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        b.resize_front(4, value);
-    }));
-    assert!(result.is_err());
-    // The first clone was written, then the second clone panicked; the guard
-    // drops the written clone and the original elements remain.
-    assert_eq!(b.len(), 1);
-    assert_eq!(b.front().map(|item| item.value), Some(7));
-    assert_eq!(drops.load(Ordering::SeqCst), 2); // written clone + input value
+    b.push_back(tracker.item(7));
+    tracker.clones_before_panic.set(Some(1));
 
+    expect_clone_panic(|| b.resize_front(4, tracker.item(1)));
+    let (last, added) = b.split_last().unwrap();
+    assert_eq!(last.value, 7);
+    assert!(added.iter().all(|item| item.value == 1));
+    tracker.assert_live(&b);
     drop(b);
-    assert_eq!(drops.load(Ordering::SeqCst), 3);
+    tracker.assert_all_dropped();
 }

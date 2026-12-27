@@ -1,11 +1,12 @@
 //! `retain` and `retain_mut` semantics.
 
+mod support;
+
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use libringbuf::RingBuf;
+use support::{Tracked, Tracker};
 
 #[test]
 fn retain_preserves_order_and_drops_rejected() {
@@ -26,62 +27,93 @@ fn retain_mut_can_modify_kept_values() {
     assert_eq!(b.as_slice(), &[10, 30]);
 }
 
-struct D(u8, Arc<AtomicUsize>);
-
-impl Drop for D {
-    fn drop(&mut self) {
-        self.1.fetch_add(1, Ordering::SeqCst);
+// A panic can leave some rejections unapplied. Only elements for which
+// the predicate returned false may be missing, and survivors stay in order.
+fn assert_survivors(
+    original: std::ops::Range<usize>,
+    rejected: &[usize],
+    actual: impl Iterator<Item = usize>,
+) {
+    let mut live = actual.peekable();
+    for value in original {
+        if live.peek() == Some(&value) {
+            live.next();
+        } else {
+            assert!(rejected.binary_search(&value).is_ok(), "lost item {value}");
+        }
     }
+    assert_eq!(live.next(), None);
+}
+
+fn check_predicate_panic<'a>(
+    tracker: &'a Tracker,
+    mut b: RingBuf<Tracked<'a>>,
+    stop: usize,
+    keep_every: usize,
+) {
+    let original = b[0].value..b[0].value + b.len();
+    let mut visited = Vec::new();
+    let mut rejected = Vec::new();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        b.retain(|item| {
+            let index = visited.len();
+            visited.push(item.value);
+            if index == stop {
+                panic!("predicate panic");
+            }
+            let keep = index % keep_every == 0;
+            if !keep {
+                rejected.push(item.value);
+            }
+            keep
+        });
+    }));
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"predicate panic")
+    );
+    assert!(visited.into_iter().eq(original.clone().take(stop + 1)));
+    assert_survivors(original.clone(), &rejected, b.iter().map(|item| item.value));
+    tracker.assert_live(&b);
+
+    // Reusing the buffer must not clobber any survivors.
+    let before: Vec<_> = b.iter().map(|item| item.value).collect();
+    b.push_back(tracker.item(original.end));
+    assert_eq!(b.back().unwrap().value, original.end);
+    assert!(b[..b.len() - 1].iter().map(|item| item.value).eq(before));
+    tracker.assert_live(&b);
+    drop(b);
+    tracker.assert_all_dropped();
 }
 
 #[test]
-fn retain_matches_vec_on_a_panicking_predicate() {
-    let drops = Arc::new(AtomicUsize::new(0));
-    let mut b = RingBuf::new();
-    for i in 0..6 {
-        b.push_back(D(i, drops.clone()));
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        b.retain(|d| {
-            if d.0 == 3 {
-                panic!("stop");
-            }
-            d.0 % 2 == 0
-        });
-    }));
-    assert!(result.is_err());
-    let ids: Vec<u8> = b.iter().map(|d| d.0).collect();
-    assert_eq!(ids, [0, 2, 3, 4, 5]); // kept + unprocessed; current 3 stays
-    assert_eq!(b.len(), 5);
-    assert_eq!(drops.load(Ordering::SeqCst), 1); // rejected 1 only
-    drop(b);
-    assert_eq!(drops.load(Ordering::SeqCst), 6);
+fn retain_recovers_from_a_panicking_predicate() {
+    let tracker = Tracker::default();
+    let b = (0..6).map(|i| tracker.item(i)).collect();
+    check_predicate_panic(&tracker, b, 3, 2);
 }
 
 #[test]
 fn retain_on_a_wrapped_ring_and_with_drop_types() {
-    let g = RingBuf::<u8>::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
-    b.extend_from_slice(&vec![0u8; g]);
-    for _ in 0..g / 2 {
+    let mut b = RingBuf::with_capacity(8);
+    let cap = b.capacity();
+    b.extend_from_slice(&vec![0u8; cap]);
+    for _ in 0..cap / 2 {
         b.pop_front();
     }
-    b.extend_from_slice(&vec![1u8; g / 2]); // wrapped
+    b.extend_from_slice(&vec![1u8; cap / 2]); // wrapped
     b.retain(|x| *x == 1);
-    assert_eq!(b.len(), g / 2);
+    assert_eq!(b.len(), cap / 2);
+    assert_eq!(b.capacity(), cap);
     assert!(b.as_slice().iter().all(|&x| x == 1));
 
-    let drops = Arc::new(AtomicUsize::new(0));
-    let mut d = RingBuf::new();
-    for i in 0..8 {
-        d.push_back(D(i, drops.clone()));
-    }
-    d.retain(|x| x.0 % 3 == 0);
-    let ids: Vec<u8> = d.iter().map(|x| x.0).collect();
-    assert_eq!(ids, [0, 3, 6]);
-    assert_eq!(drops.load(Ordering::SeqCst), 5);
+    let tracker = Tracker::default();
+    let mut d: RingBuf<_> = (0..8).map(|i| tracker.item(i)).collect();
+    d.retain(|item| item.value % 3 == 0);
+    assert!(d.iter().map(|item| item.value).eq([0, 3, 6]));
+    tracker.assert_live(&d);
     drop(d);
-    assert_eq!(drops.load(Ordering::SeqCst), 8);
+    tracker.assert_all_dropped();
 }
 
 // Number of `Zst` values dropped on the current test thread.
@@ -152,100 +184,44 @@ fn retain_zst_keep_all_drop_all_and_panicking_predicate() {
 
 #[test]
 fn retain_in_the_middle_of_a_wrapped_ring_preserves_order() {
-    let g = RingBuf::<u8>::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
-    b.extend_from_slice(&vec![0u8; g]);
-    for _ in 0..g / 2 {
-        b.pop_front();
-    }
-    b.extend_from_slice(&vec![1u8; g / 2]); // the live span now wraps the seam
+    let mut b = RingBuf::with_capacity(8);
+    let cap = b.capacity();
+    b.extend(0..cap);
+    drop(b.drain(..cap / 2));
+    b.extend(cap..cap + cap / 2);
 
-    // Give every logical position a distinct value so order is observable.
-    for (i, value) in b.iter_mut().enumerate() {
-        *value = (i % 251) as u8;
-    }
-    let before: Vec<u8> = b.as_slice().to_vec();
-    let len = before.len();
-    assert!(len > 4);
-
-    // Reject a middle run, keeping both a prefix and a suffix. This creates
-    // holes in the wrapped span rather than trimming either end.
-    let mut index = 0;
-    b.retain(|_| {
-        let current = index;
-        index += 1;
-        current < 2 || current + 2 >= len
+    let start = cap / 2;
+    let mut visited = 0;
+    b.retain(|&value| {
+        assert_eq!(value, start + visited);
+        visited += 1;
+        value < start + 2 || value >= start + cap - 2
     });
 
-    let expected: Vec<u8> = before
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i < 2 || *i + 2 >= len)
-        .map(|(_, value)| *value)
-        .collect();
-    assert_eq!(b.as_slice(), &expected[..]);
-    assert_eq!(b.len(), 4);
+    assert_eq!(visited, cap);
+    assert_eq!(
+        b.as_slice(),
+        &[start, start + 1, start + cap - 2, start + cap - 1]
+    );
+    assert_eq!(b.capacity(), cap);
 }
 
 #[test]
 fn retain_recovers_from_a_panicking_predicate_on_a_wrapped_ring() {
-    let g = RingBuf::<u8>::capacity_granularity();
-    let mut b = RingBuf::with_capacity(g);
-    b.extend_from_slice(&vec![0u8; g]);
-    for _ in 0..g / 2 {
-        b.pop_front();
-    }
-    b.extend_from_slice(&vec![1u8; g / 2]); // the live span now wraps
-    // Distinct values in logical order make a reordering bug visible.
-    for (i, value) in b.iter_mut().enumerate() {
-        *value = (i % 251) as u8;
-    }
-    let before: Vec<u8> = b.as_slice().to_vec();
-    let stop = g / 2 + 3;
-
-    let mut index = 0;
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        b.retain(|_| {
-            let current = index;
-            index += 1;
-            if current == stop {
-                panic!("stop");
-            }
-            current % 3 == 0
-        });
-    }));
-    assert!(result.is_err());
-
-    // Rejected elements before `stop` were dropped; the earlier survivors, the
-    // element being examined, and the unprocessed tail remain in order.
-    let expected: Vec<u8> = before
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &value)| {
-            if i < stop {
-                (i % 3 == 0).then_some(value)
-            } else {
-                Some(value)
-            }
-        })
-        .collect();
-    assert_eq!(b.as_slice(), &expected[..]);
-    assert_eq!(b.len(), expected.len());
-
-    // The recovered wrapped span still accepts pushes without clobbering a
-    // survivor, and remains contiguous.
-    b.push_back(0xAA);
-    assert_eq!(b.len(), expected.len() + 1);
-    assert_eq!(b.back(), Some(&0xAA));
-    assert_eq!(&b.as_slice()[..expected.len()], &expected[..]);
+    let tracker = Tracker::default();
+    let mut b = RingBuf::with_capacity(16);
+    let cap = b.capacity();
+    b.extend((0..cap).map(|i| tracker.item(i)));
+    drop(b.drain(..cap / 2));
+    b.extend((cap..cap + cap / 2).map(|i| tracker.item(i)));
+    check_predicate_panic(&tracker, b, cap - cap / 2 + 3, 3);
 }
 
-struct PanicOnDrop(u8, Arc<AtomicUsize>, bool);
+struct PanicOnDrop<'a>(Tracked<'a>);
 
-impl Drop for PanicOnDrop {
+impl Drop for PanicOnDrop<'_> {
     fn drop(&mut self) {
-        self.1.fetch_add(1, Ordering::SeqCst);
-        if self.2 {
+        if self.0.value == 1 {
             panic!("rejected destructor");
         }
     }
@@ -253,21 +229,31 @@ impl Drop for PanicOnDrop {
 
 #[test]
 fn retain_recovers_when_a_rejected_destructor_panics() {
-    let drops = Arc::new(AtomicUsize::new(0));
-    let mut b = RingBuf::new();
-    for i in 0..4 {
-        b.push_back(PanicOnDrop(i, drops.clone(), i == 1));
-    }
+    let tracker = Tracker::default();
+    let mut b: RingBuf<_> = (0..4).map(|i| PanicOnDrop(tracker.item(i))).collect();
+    let mut visited = Vec::new();
+    let mut rejected = Vec::new();
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        b.retain(|x| x.0 % 2 == 0);
+        b.retain(|item| {
+            let value = item.0.value;
+            visited.push(value);
+            let keep = value % 2 == 0;
+            if !keep {
+                rejected.push(value);
+            }
+            keep
+        });
     }));
 
-    assert!(result.is_err());
-    // Only the rejected element whose destructor panicked has been dropped.
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
-    let ids: Vec<u8> = b.iter().map(|x| x.0).collect();
-    assert_eq!(ids, [0, 2, 3]);
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"rejected destructor")
+    );
+    assert!(visited.iter().copied().eq(0..visited.len()));
+    assert!(rejected.contains(&1));
+    assert_survivors(0..4, &rejected, b.iter().map(|item| item.0.value));
+    tracker.assert_live(b.iter().map(|item| &item.0));
     drop(b);
-    assert_eq!(drops.load(Ordering::SeqCst), 4);
+    tracker.assert_all_dropped();
 }

@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod support;
+
 use libringbuf::RingBuf;
+use support::Tracker;
 
 #[derive(Clone)]
 #[allow(dead_code)] // the payload identifies the element, but only its drop is observed
@@ -80,7 +83,7 @@ fn split_off_and_append_move_without_dropping() {
     assert_eq!((b.len(), tail.len()), (8, 0));
     assert_eq!(n.load(Ordering::SeqCst), 0);
 
-    // The emptied source keeps its capacity but owns no elements.
+    // The emptied source no longer owns any elements.
     drop(tail);
     assert_eq!(n.load(Ordering::SeqCst), 0);
 
@@ -96,7 +99,6 @@ fn insert_and_remove_move_without_dropping() {
         b.push_back(D(i, n.clone()));
     }
 
-    // Inserting shifts the tail bitwise, including an append at `len`.
     b.insert(2, D(6, n.clone()));
     b.insert(6, D(7, n.clone()));
     assert_eq!(b.len(), 8);
@@ -138,43 +140,36 @@ fn swap_remove_front_and_back_move_without_dropping() {
 
 #[test]
 fn resize_and_resize_with_drop_exactly_once() {
-    let n = counter();
+    let tracker = Tracker::default();
     let mut b = RingBuf::new();
 
-    // Growing clones the argument for every new slot except the last, which
-    // takes the owned argument, matching `VecDeque::resize`.
-    b.resize(3, D(0, n.clone()));
-    assert_eq!(b.len(), 3);
-    assert_eq!(n.load(Ordering::SeqCst), 0);
+    b.resize(3, tracker.item(0));
+    assert!(b.iter().map(|item| item.value).eq([0, 0, 0]));
+    tracker.assert_live(&b);
 
-    b.resize(5, D(1, n.clone()));
-    assert_eq!(b.len(), 5);
-    assert_eq!(n.load(Ordering::SeqCst), 0);
+    b.resize(5, tracker.item(1));
+    assert!(b.iter().map(|item| item.value).eq([0, 0, 0, 1, 1]));
+    tracker.assert_live(&b);
 
-    // Shrinking drops the truncated tail and drops the unused argument.
-    b.resize(2, D(2, n.clone()));
-    assert_eq!(b.len(), 2);
-    assert_eq!(n.load(Ordering::SeqCst), 4);
+    b.resize(2, tracker.item(2));
+    assert!(b.iter().map(|item| item.value).eq([0, 0]));
+    tracker.assert_live(&b);
 
-    // `resize_with` calls the generator once per new element.
     let mut generated = 0;
     b.resize_with(4, || {
         generated += 1;
-        D(3, n.clone())
+        tracker.item(generated)
     });
     assert_eq!(generated, 2);
-    assert_eq!(b.len(), 4);
-    assert_eq!(n.load(Ordering::SeqCst), 4);
+    assert!(b.iter().map(|item| item.value).eq([0, 0, 1, 2]));
+    tracker.assert_live(&b);
 
-    // Shrinking through `resize_with` must not call the generator.
     b.resize_with(1, || unreachable!("shrink must not call the generator"));
-    assert_eq!(b.len(), 1);
-    assert_eq!(n.load(Ordering::SeqCst), 7);
+    assert!(b.iter().map(|item| item.value).eq([0]));
+    tracker.assert_live(&b);
 
     drop(b);
-    // Created: 3 elements for the first grow + 2 for the second + 1 unused
-    // argument + 2 generated elements = 8.
-    assert_eq!(n.load(Ordering::SeqCst), 8);
+    tracker.assert_all_dropped();
 }
 
 #[test]
@@ -192,8 +187,7 @@ fn wrapped_insert_remove_and_swap_remove_drop_exactly_once() {
 
     // Free three front slots and push one element back. The live span now
     // crosses the end of the mapping while two spare slots remain, so the
-    // insert below shifts a wrapped span without growing (growth would reset
-    // the start index).
+    // insert below has room to shift a wrapped span without growing.
     let freed = 3;
     for _ in 0..freed {
         drop(b.pop_front().unwrap());

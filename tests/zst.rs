@@ -5,11 +5,18 @@ use core::cell::Cell;
 use libringbuf::RingBuf;
 
 thread_local! {
+    static CLONES: Cell<usize> = const { Cell::new(0) };
     static DROPS: Cell<usize> = const { Cell::new(0) };
 }
 
-#[derive(Clone)]
 struct Zst;
+
+impl Clone for Zst {
+    fn clone(&self) -> Self {
+        CLONES.with(|count| count.set(count.get() + 1));
+        Self
+    }
+}
 
 impl Drop for Zst {
     fn drop(&mut self) {
@@ -163,12 +170,11 @@ fn zst_prepend_updates_counts() {
     assert_eq!((b.len(), other.len()), (3, 0));
     let src = [Zst, Zst];
     b.prepend_from_slice(&src);
-    // The source array owns separate zero-sized values; forget it so the
-    // assertion below counts only the values owned by `b`.
-    std::mem::forget(src);
     assert_eq!(b.len(), 5);
     drop(b);
     assert_eq!(drops(), 5);
+    drop(src);
+    assert_eq!(drops(), 7);
 }
 
 #[test]
@@ -192,7 +198,7 @@ fn resize_front_handles_a_wrapped_buffer() {
     b.drain(..cap / 2).for_each(drop);
     b.push_back(4);
 
-    b.resize_front(cap / 2 + 3, 9);
+    b.resize_front(b.len() + 2, 9);
     assert_eq!(&b.as_slice()[..3], &[9, 9, 3]);
     assert_eq!(b.back(), Some(&4));
 }
@@ -203,8 +209,11 @@ fn zst_resize_front_updates_the_count() {
     b.push_back(Zst);
     b.resize_front(4, Zst);
     assert_eq!(b.len(), 4);
-    b.resize_front_with(2, || Zst);
+    let created = 2 + CLONES.with(Cell::get);
+    assert_eq!(drops() + b.len(), created);
+    b.resize_front_with(2, || unreachable!("shrink must not call the generator"));
     assert_eq!(b.len(), 2);
+    assert_eq!(drops() + b.len(), created);
     drop(b);
-    assert_eq!(drops(), 4);
+    assert_eq!(drops(), created);
 }

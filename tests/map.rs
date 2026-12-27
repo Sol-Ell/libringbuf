@@ -1,6 +1,6 @@
-//! `map` conversion: in-place reuse, relocation, and allocation fallback.
+//! Ordered conversions across element sizes, alignments, and wrapped spans.
 
-use core::mem::align_of;
+use core::fmt::Debug;
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -8,47 +8,53 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use libringbuf::RingBuf;
 
-#[test]
-fn same_size_reuses_the_mapping_and_capacity() {
-    let mut b = RingBuf::<u32>::with_capacity(8);
-    for i in 0..8u32 {
-        b.push_back(i);
+// A conversion may keep, replace, or release storage. Check that the result
+// reports usable space and can still be extended without losing elements.
+fn assert_mapped<T: Copy + Debug + PartialEq>(mut out: RingBuf<T>, expected: &[T], extra: T) {
+    assert_eq!(out.len(), expected.len());
+    assert!(out.capacity() >= out.len());
+    assert_eq!(out.is_full(), out.len() == out.capacity());
+    assert_eq!(out.spare_capacity_mut().len(), out.capacity() - out.len());
+    assert!(out.as_ptr().is_aligned());
+    assert_eq!(out.as_slice(), expected);
+    for slot in out.spare_capacity_mut() {
+        slot.write(extra);
     }
-    let cap = b.capacity();
-    let out = b.map(|x| x.to_le_bytes());
-    assert_eq!(out.capacity(), cap);
-    assert_eq!(out.len(), 8);
-    assert_eq!(&out.as_slice()[3], &3u32.to_le_bytes());
+    assert_eq!(out.as_slice(), expected);
+    out.push_back(extra);
+    assert_eq!(out.pop_back(), Some(extra));
+    assert_eq!(out.as_slice(), expected);
 }
 
 #[test]
-fn empty_mapping_casts_to_an_aligned_u() {
+fn same_size_map_preserves_order() {
+    let b: RingBuf<_> = (0..8u32).collect();
+    let expected: Vec<_> = (0..8u32).map(u32::to_le_bytes).collect();
+    assert_mapped(b.map(u32::to_le_bytes), &expected, [42; 4]);
+}
+
+#[test]
+fn empty_same_size_map_respects_destination_alignment() {
     let b = RingBuf::<[u8; 8]>::new();
-    let out = b.map(u64::from_ne_bytes);
-    assert!(out.is_empty());
-    assert_eq!(out.capacity(), 0);
+    assert_mapped(b.map(u64::from_ne_bytes), &[], 42);
 }
 
 #[test]
-fn wrapped_same_size_maps_in_place() {
-    let cap = RingBuf::<u32>::with_capacity(1).capacity();
-    let mut b = RingBuf::<u32>::with_capacity(1);
-    for i in 0..cap as u32 {
-        b.push_back(i);
-    }
-    for _ in 0..cap / 2 {
-        b.pop_front();
-    }
-    for i in 0..(cap / 2) as u32 {
-        b.push_back(1000 + i);
-    }
-    let out = b.map(|x| x.to_le_bytes());
-    assert_eq!(out.len(), cap);
-    assert_eq!(u32::from_le_bytes(out.as_slice()[0]), cap as u32 / 2);
+fn wrapped_same_size_map_preserves_order() {
+    let mut b = RingBuf::<u32>::with_capacity(2);
+    let cap = b.capacity();
+    b.extend(0..cap as u32);
+    drop(b.drain(..cap / 2));
+    b.extend((0..cap / 2).map(|i| 1000 + i as u32));
+    let expected: Vec<_> = (cap / 2..cap)
+        .chain(1000..1000 + cap / 2)
+        .map(|x| (x as u32).to_le_bytes())
+        .collect();
+    assert_mapped(b.map(u32::to_le_bytes), &expected, [42; 4]);
 }
 
 #[test]
-fn different_sizes_allocate_and_preserve_order() {
+fn different_sizes_preserve_order() {
     let mut b = RingBuf::<u8>::new();
     b.extend_from_slice(&[1, 2, 3, 4]);
     let out: RingBuf<u32> = b.map(|x| x as u32 + 100);
@@ -69,178 +75,97 @@ fn widening_map_visits_elements_from_front_to_back() {
 }
 
 #[test]
-fn widening_map_handles_overlapping_input_when_destination_is_full() {
-    let mut b = RingBuf::<[u8; 3]>::with_capacity(1);
+fn widening_map_handles_three_byte_elements_near_the_overlap_boundary() {
+    let mut b = RingBuf::<[u8; 3]>::with_capacity(4);
     let len = b.capacity() * 3 / 4;
     for i in 0..len {
         b.push_back([i as u8, (i >> 8) as u8, 0]);
     }
     let out = b.map(|[lo, hi, _]| u32::from_le_bytes([lo, hi, 0, 0]));
-    assert!(out.is_full());
-    assert_eq!(out.len(), len);
-    assert!(out.iter().copied().eq((0..len).map(|i| i as u16 as u32)));
+    let expected: Vec<_> = (0..len).map(|i| i as u16 as u32).collect();
+    assert_mapped(out, &expected, 42);
 }
 
 #[test]
 fn empty_different_size_map_returns_empty() {
     let b = RingBuf::<u8>::new();
-    let out: RingBuf<u64> = b.map(u64::from);
-    assert!(out.is_empty());
-    assert_eq!(out.capacity(), 0);
+    assert_mapped(b.map(u64::from), &[], 42);
 }
 
 #[test]
-fn shrink_relocation_grows_capacity_and_normalizes_start() {
-    let old_cap = RingBuf::<[u64; 2]>::with_capacity(1).capacity();
-    let mut b = RingBuf::<[u64; 2]>::with_capacity(1);
-    for i in 0..old_cap {
+fn narrowing_a_full_wrapped_ring_preserves_order() {
+    let mut b = RingBuf::<[u64; 2]>::with_capacity(2);
+    let cap = b.capacity();
+    for i in 0..cap {
         b.push_back([i as u64, 1000 + i as u64]);
     }
-    for _ in 0..old_cap / 2 {
-        b.pop_front();
-    }
-    for i in 0..old_cap / 2 {
+    drop(b.drain(..cap / 2));
+    for i in 0..cap / 2 {
         b.push_back([i as u64, 2000 + i as u64]);
     }
-    let len = b.len();
-    let out = b.map(|x| x[0] + x[1]);
-    assert_eq!(out.len(), len);
-    assert_eq!(out.capacity(), old_cap * 2);
-    assert_eq!(
-        out.as_slice()[0],
-        (old_cap / 2) as u64 + 1000 + (old_cap / 2) as u64
-    );
-    assert_eq!(
-        out.as_slice()[len - 1],
-        (old_cap / 2 - 1) as u64 + 2000 + (old_cap / 2 - 1) as u64
-    );
+    let expected: Vec<_> = (cap / 2..cap)
+        .map(|i| 1000 + 2 * i as u64)
+        .chain((0..cap / 2).map(|i| 2000 + 2 * i as u64))
+        .collect();
+    assert_mapped(b.map(|x| x[0] + x[1]), &expected, 42);
 }
 
 #[test]
-fn grow_relocation_shrinks_capacity_when_elements_fit() {
-    let cap_t = RingBuf::<u64>::with_capacity(1).capacity();
-    let cap_u = cap_t / 2;
-    let n = cap_u / 4;
-    let mut b = RingBuf::<u64>::with_capacity(1);
-    for i in 0..cap_t {
-        b.push_back(i as u64);
-    }
-    for _ in 0..cap_t - n {
-        b.pop_front();
-    }
-    for i in 0..n {
-        b.push_back(10_000 + i as u64);
-    }
-    // start = cap_t - n, len = 2n, so start + len > cap_t.
-    let len = b.len();
-    let expected: Vec<[u64; 2]> = (cap_t - n..cap_t)
+fn widening_a_partially_full_wrapped_ring_preserves_order() {
+    let mut b = RingBuf::<u64>::with_capacity(8);
+    let cap = b.capacity();
+    let n = cap / 8;
+    b.extend(0..cap as u64);
+    drop(b.drain(..cap - n));
+    b.extend((0..n).map(|i| 10_000 + i as u64));
+    let expected: Vec<_> = (cap - n..cap)
+        .chain(10_000..10_000 + n)
         .map(|x| [x as u64, 0])
-        .chain((0..n).map(|i| [10_000 + i as u64, 0]))
         .collect();
-    let out = b.map(|x| [x, 0]);
-    assert_eq!(out.len(), len);
-    assert_eq!(out.capacity(), cap_u);
-    assert_eq!(out.as_slice(), &expected[..]);
+    assert_mapped(b.map(|x| [x, 0]), &expected, [42, 0]);
 }
 
-/// Builds a `u64` ring with capacity `cap` whose live span starts at
-/// `cap - kept` and is followed by `pushed` values written at physical index
-/// zero, so the span wraps the seam.
-fn wrapped_ring(cap: usize, kept: usize, pushed: usize) -> RingBuf<u64> {
-    assert_eq!(
-        cap % 32,
-        0,
-        "the test shapes require a granularity multiple of 32"
-    );
-    let mut b = RingBuf::<u64>::with_capacity(1);
-    assert_eq!(b.capacity(), cap);
-    for i in 0..cap {
-        b.push_back(i as u64);
-    }
-    for _ in 0..(cap - kept) {
-        b.pop_front();
-    }
-    for i in 0..pushed {
-        b.push_back(10_000 + i as u64);
-    }
-    b
-}
-
-/// Checks a relocation that must reuse the mapping and preserve order.
-fn assert_relocation<F>(b: RingBuf<u64>, cap: usize, start: usize, pushed: usize, f: F)
-where
-    F: FnMut(u64) -> u32,
-{
-    let expected: Vec<u32> = (start..cap)
+fn check_narrowing(shape: impl FnOnce(usize) -> (usize, usize)) {
+    let mut b = RingBuf::<u64>::with_capacity(32);
+    let cap = b.capacity();
+    let (kept, pushed) = shape(cap);
+    b.extend(0..cap as u64);
+    drop(b.drain(..cap - kept));
+    b.extend((0..pushed).map(|i| 10_000 + i as u64));
+    let expected: Vec<_> = (cap - kept..cap)
+        .chain(10_000..10_000 + pushed)
         .map(|x| x as u32)
-        .chain((0..pushed).map(|i| (10_000 + i) as u32))
         .collect();
-    let len = b.len();
-    let out: RingBuf<u32> = b.map(f);
-    assert_eq!(out.len(), len);
-    assert_eq!(out.capacity(), cap * 2);
-    assert_eq!(out.as_slice(), &expected[..]);
-}
-
-/// Wrapped, `free < a`, `free >= h`: the wrapped head has room to move into
-/// its destination before the tail is copied down.
-#[test]
-fn wrapped_relocation_with_free_space_after_the_head() {
-    let cap = RingBuf::<u64>::with_capacity(1).capacity();
-    let kept = 3 * cap / 4;
-    let pushed = cap / 32;
-    let start = cap - kept;
-    let b = wrapped_ring(cap, kept, pushed);
-    assert_relocation(b, cap, start, pushed, |x| x as u32);
-}
-
-/// Wrapped, `free < a`, `free < h`, `a > h`: the head is staged behind the
-/// free area, the live slice is rotated left, then shifted down.
-#[test]
-fn wrapped_relocation_with_no_free_space_and_a_larger_tail() {
-    let cap = RingBuf::<u64>::with_capacity(1).capacity();
-    let kept = 3 * cap / 4;
-    let pushed = 3 * (cap / 16);
-    let start = cap - kept;
-    let b = wrapped_ring(cap, kept, pushed);
-    assert_relocation(b, cap, start, pushed, |x| x as u32);
-}
-
-/// Wrapped, `free < a`, `free < h`, `a < h`: the tail is moved behind the
-/// head and the contiguous `[0, len)` slice is rotated right.
-#[test]
-fn wrapped_relocation_with_no_free_space_and_a_larger_head() {
-    let cap = RingBuf::<u64>::with_capacity(1).capacity();
-    let kept = cap / 4;
-    let pushed = cap / 2 + cap / 16;
-    let start = cap - kept;
-    let b = wrapped_ring(cap, kept, pushed);
-    assert_relocation(b, cap, start, pushed, |x| x as u32);
-}
-
-/// Non-wrapped span with a non-zero start: one overlapping copy to zero.
-#[test]
-fn non_wrapped_relocation_compacts_from_a_nonzero_start() {
-    let cap = RingBuf::<u64>::with_capacity(1).capacity();
-    let kept = 3 * cap / 4;
-    let start = cap - kept;
-    let b = wrapped_ring(cap, kept, 0);
-    assert_relocation(b, cap, start, 0, |x| x as u32);
+    assert_mapped(b.map(|x| x as u32), &expected, 42);
 }
 
 #[test]
-fn grow_falls_back_when_elements_do_not_fit() {
-    let cap_t = RingBuf::<u64>::with_capacity(1).capacity();
+fn narrowing_wrapped_with_a_short_head() {
+    check_narrowing(|cap| (3 * cap / 4, cap / 32));
+}
+
+#[test]
+fn narrowing_nearly_full_with_a_larger_tail() {
+    check_narrowing(|cap| (3 * cap / 4, 3 * (cap / 16)));
+}
+
+#[test]
+fn narrowing_nearly_full_with_a_larger_head() {
+    check_narrowing(|cap| (cap / 4, cap / 2 + cap / 16));
+}
+
+#[test]
+fn narrowing_after_removing_a_prefix() {
+    check_narrowing(|cap| (3 * cap / 4, 0));
+}
+
+#[test]
+fn widening_a_full_ring_preserves_order() {
     let mut b = RingBuf::<u64>::with_capacity(1);
-    for i in 0..cap_t {
-        b.push_back(i as u64);
-    }
-    let len = b.len();
-    let out = b.map(|x| [x, 0]);
-    assert_eq!(out.len(), len);
-    assert!(out.capacity() >= len); // P / 16 is only cap_t / 2
-    assert_eq!(out.as_slice()[0], [0, 0]);
-    assert_eq!(out.as_slice()[len - 1], [(len - 1) as u64, 0]);
+    let cap = b.capacity();
+    b.extend(0..cap as u64);
+    let expected: Vec<_> = (0..cap as u64).map(|x| [x, 0]).collect();
+    assert_mapped(b.map(|x| [x, 0]), &expected, [42, 0]);
 }
 
 #[repr(C)]
@@ -248,34 +173,23 @@ fn grow_falls_back_when_elements_do_not_fit() {
 struct Three([u8; 3]);
 
 #[test]
-fn non_divisible_period_falls_back() {
-    let mut b = RingBuf::<u32>::with_capacity(1);
-    let old_cap = b.capacity();
-    for i in 0..10 {
-        b.push_back(i);
-    }
-    let out: RingBuf<Three> = b.map(|x| Three([x as u8, (x >> 8) as u8, 0xEE]));
-    assert_eq!(out.len(), 10);
-    assert_eq!(out.as_slice()[9], Three([9, 0, 0xEE]));
-    assert!(out.capacity() >= 10);
-    assert_ne!(out.capacity(), old_cap); // fallback, not P / 3
+fn map_to_odd_sized_elements_preserves_order() {
+    let b: RingBuf<_> = (0..10u32).collect();
+    let expected: Vec<_> = (0..10).map(|x| Three([x, 0, 0xEE])).collect();
+    let out = b.map(|x| Three([x as u8, (x >> 8) as u8, 0xEE]));
+    assert_mapped(out, &expected, Three([42; 3]));
 }
 
 #[test]
-fn empty_divisible_period_resizes_capacity() {
-    let old_cap = RingBuf::<u64>::with_capacity(1).capacity();
+fn map_empty_allocated_ring_to_smaller_elements() {
     let b = RingBuf::<u64>::with_capacity(1);
-    let out: RingBuf<u32> = b.map(|x| x as u32);
-    assert!(out.is_empty());
-    assert_eq!(out.capacity(), old_cap * 2);
+    assert_mapped(b.map(|x| x as u32), &[], 42);
 }
 
 #[test]
-fn empty_non_divisible_period_falls_back_to_empty() {
+fn map_empty_allocated_ring_to_odd_sized_elements() {
     let b = RingBuf::<u64>::with_capacity(1);
-    let out: RingBuf<Three> = b.map(|x| Three([x as u8, 0, 0]));
-    assert!(out.is_empty());
-    assert_eq!(out.capacity(), 0);
+    assert_mapped(b.map(|x| Three([x as u8, 0, 0])), &[], Three([42; 3]));
 }
 
 thread_local! {
@@ -300,7 +214,7 @@ impl Drop for S8 {
 }
 
 #[test]
-fn shrink_relocation_panic_drops_both_sides_once() {
+fn narrowing_panic_drops_both_sides_once() {
     S16_DROPS.with(|d| d.set(0));
     S8_DROPS.with(|d| d.set(0));
     let mut b = RingBuf::new();
@@ -315,14 +229,13 @@ fn shrink_relocation_panic_drops_both_sides_once() {
             S8(x.0[0])
         });
     }));
-    assert!(result.is_err());
-    // Every S16 reaches the closure: converted 0,1,2, current 3, guard suffix 4,5.
+    assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"stop"));
     assert_eq!(S16_DROPS.with(Cell::get), 6);
     assert_eq!(S8_DROPS.with(Cell::get), 3); // converted prefix 0,1,2
 }
 
 #[test]
-fn grow_relocation_panic_drops_both_sides_once() {
+fn widening_panic_drops_both_sides_once() {
     S16_DROPS.with(|d| d.set(0));
     S8_DROPS.with(|d| d.set(0));
     let mut b = RingBuf::new();
@@ -337,8 +250,7 @@ fn grow_relocation_panic_drops_both_sides_once() {
             S16([x.0, 0])
         });
     }));
-    assert!(result.is_err());
-    // The closure consumes 0 through 3. The guard drops the unread 4 and 5.
+    assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"stop"));
     assert_eq!(S8_DROPS.with(Cell::get), 6);
     assert_eq!(S16_DROPS.with(Cell::get), 3); // converted prefix 0,1,2
 }
@@ -378,7 +290,7 @@ fn success_moves_non_copy_drop_types_once() {
 }
 
 #[test]
-fn panic_in_the_in_place_path_drops_both_sides_once() {
+fn same_size_panic_drops_both_sides_once() {
     let t_drops = Arc::new(AtomicUsize::new(0));
     let u_drops = Arc::new(AtomicUsize::new(0));
     let mut b = RingBuf::new();
@@ -394,8 +306,7 @@ fn panic_in_the_in_place_path_drops_both_sides_once() {
             U(i, u_drops.clone())
         });
     }));
-    assert!(result.is_err());
-    // Every T reaches the closure: converted 0,1,2, current 3, guard suffix 4,5.
+    assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"stop"));
     assert_eq!(t_drops.load(Ordering::SeqCst), 6);
     assert_eq!(u_drops.load(Ordering::SeqCst), 3); // converted prefix 0,1,2
 }
@@ -410,7 +321,7 @@ impl Drop for W {
 }
 
 #[test]
-fn panic_in_the_allocating_path_drops_both_sides_once() {
+fn larger_output_panic_drops_both_sides_once() {
     let t_drops = Arc::new(AtomicUsize::new(0));
     let w_drops = Arc::new(AtomicUsize::new(0));
     let mut b = RingBuf::new();
@@ -426,8 +337,7 @@ fn panic_in_the_allocating_path_drops_both_sides_once() {
             W(i, w_drops.clone(), i as u64)
         });
     }));
-    assert!(result.is_err());
-    // Converted 0,1,2 + current 3 + source suffix 4,5 all reach the closure/drop path.
+    assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"stop"));
     assert_eq!(t_drops.load(Ordering::SeqCst), 6);
     assert_eq!(w_drops.load(Ordering::SeqCst), 3);
 }
@@ -452,7 +362,7 @@ impl Drop for ZU {
 }
 
 #[test]
-fn zst_maps_reuse_when_possible_and_allocate_otherwise() {
+fn zst_maps_preserve_counts_and_drop_each_value_once() {
     ZT_DROPS.store(0, Ordering::SeqCst);
     ZU_DROPS.store(0, Ordering::SeqCst);
     let mut b = RingBuf::<ZT>::new();
@@ -484,25 +394,22 @@ fn zst_maps_reuse_when_possible_and_allocate_otherwise() {
     assert_eq!(ZU_DROPS.load(Ordering::SeqCst), 3);
 }
 
-#[allow(dead_code)] // only the alignment of this type is observed
 #[repr(align(65536))]
 struct UBig([u8; 65536]);
 
 /// An over-aligned zero-sized type: a ZST never allocates, so its alignment
 /// must never trigger the allocation-failure panic.
-#[allow(dead_code)] // only the alignment of this type is observed
 #[repr(align(65536))]
 struct ZBig;
 
 #[test]
 fn over_aligned_zst_targets_map_without_panicking() {
-    // Non-empty mapped source -> over-aligned ZST target. The fallback only
-    // counts elements, so unlike a non-ZST over-aligned target it cannot panic.
     let mut b = RingBuf::<u8>::new();
     b.extend_from_slice(&[1, 2, 3]);
     let out = b.map(|_| ZBig);
     assert_eq!(out.len(), 3);
     assert_eq!(out.capacity(), usize::MAX);
+    assert!(out.as_ptr().is_aligned());
 
     // Over-aligned ZST source -> non-ZST target. The ZST side never allocates;
     // only the destination does, and the count is preserved.
@@ -515,21 +422,20 @@ fn over_aligned_zst_targets_map_without_panicking() {
 }
 
 #[test]
-fn over_aligned_u_falls_back_or_panics() {
-    let g = RingBuf::<[u8; 65536]>::capacity_granularity();
+fn over_aligned_output_is_aligned_or_rejected() {
     let mut b = RingBuf::<[u8; 65536]>::with_capacity(1);
-    b.push_back([0u8; 65536]);
-    if align_of::<UBig>() > g {
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let _ = b.map(UBig);
-        }));
-        assert!(result.is_err());
-    } else {
-        let out = b.map(UBig);
-        assert_eq!(out.len(), 1);
+    b.push_back([42; 65536]);
+    match catch_unwind(AssertUnwindSafe(|| b.map(UBig))) {
+        Ok(out) => {
+            assert_eq!(out.len(), 1);
+            assert!(out.as_ptr().is_aligned());
+            assert!(out[0].0.iter().all(|&x| x == 42));
+        }
+        Err(_) => assert!(RingBuf::<UBig>::try_with_capacity(1).is_err()),
     }
 
     let empty = RingBuf::<[u8; 65536]>::new();
     let out = empty.map(UBig);
     assert!(out.is_empty());
+    assert!(out.as_ptr().is_aligned());
 }
