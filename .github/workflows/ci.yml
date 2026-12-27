@@ -7,6 +7,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      apple_silicon:
+        description: Run native macOS tests on Apple Silicon
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,7 +34,12 @@ jobs:
       # One platform failing should not hide the other two results.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # The ARM64 pool can time out before assigning a runner. Keep both
+        # architectures in cross-check and allow a native ARM64 run on demand.
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - ${{ inputs.apple_silicon && 'macos-latest' || 'macos-26-intel' }}
     steps:
       - uses: actions/checkout@v5
       - name: Install stable toolchain with rustfmt and clippy
