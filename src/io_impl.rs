@@ -56,8 +56,7 @@ impl BufRead for RingBuf<u8> {
 impl Write for RingBuf<u8> {
     fn write(&mut self, src: &[u8]) -> io::Result<usize> {
         self.try_reserve(src.len()).map_err(reserve_error)?;
-        self.extend_from_slice(src);
-        Ok(src.len())
+        Ok(self.extend_from_slice_within_capacity(src))
     }
 
     fn write_vectored(&mut self, src: &[IoSlice<'_>]) -> io::Result<usize> {
@@ -67,7 +66,7 @@ impl Write for RingBuf<u8> {
             .ok_or(io::ErrorKind::InvalidInput)?;
         self.try_reserve(len).map_err(reserve_error)?;
         for part in src {
-            self.extend_from_slice(part);
+            self.extend_from_slice_within_capacity(part);
         }
         Ok(len)
     }

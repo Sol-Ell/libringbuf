@@ -1,5 +1,52 @@
 use libringbuf::RingBuf;
 
+mod support;
+
+#[test]
+fn bounded_extension_clones_only_the_prefix_that_fits() {
+    let tracker = support::Tracker::default();
+    {
+        let src = [tracker.item(1), tracker.item(2), tracker.item(3)];
+        let mut b = RingBuf::new();
+        assert_eq!(b.extend_from_slice_within_capacity(&src), 0);
+        assert_eq!(b.capacity(), 0);
+
+        b.reserve(3);
+        let cap = b.capacity();
+        b.resize_with(cap - 2, || tracker.item(0));
+        tracker.clones_before_panic.set(Some(2));
+        assert_eq!(b.extend_from_slice_within_capacity(&src), 2);
+        assert_eq!(b.extend_from_slice_within_capacity(&src), 0);
+        assert_eq!(b.capacity(), cap);
+        assert_eq!(b.len(), cap);
+        assert!(b[cap - 2..].iter().map(|item| item.value).eq([1, 2]));
+        tracker.assert_live(b.iter().chain(&src));
+    }
+    tracker.assert_all_dropped();
+}
+
+#[test]
+fn bounded_extension_owns_only_initialized_slots_after_a_panic() {
+    let tracker = support::Tracker::default();
+    {
+        let src = [tracker.item(1), tracker.item(2), tracker.item(3)];
+        let mut b = RingBuf::with_capacity(4);
+        b.push_back(tracker.item(0));
+        tracker.clones_before_panic.set(Some(1));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            b.extend_from_slice_within_capacity(&src);
+        }));
+        assert!(result.is_err());
+        assert_eq!(b[0].value, 0);
+        assert!(b.len() <= 2);
+        if b.len() == 2 {
+            assert_eq!(b[1].value, 1);
+        }
+        tracker.assert_live(b.iter().chain(&src));
+    }
+    tracker.assert_all_dropped();
+}
+
 #[test]
 fn spare_capacity_mut_publishes_the_written_prefix() {
     let mut b = RingBuf::<u32>::with_capacity(4);

@@ -49,6 +49,8 @@ or when you create many small ones.
   `TryPushError` gives you the rejected `value` and the reservation `error`.
 - Use `try_push_back_within_capacity` or `try_push_front_within_capacity` to
   avoid growing the buffer. Both return the value if the buffer is full.
+- Use `extend_from_slice_within_capacity` to append just the prefix that fits.
+  It returns the number of elements appended.
 - Zero-sized elements require no allocation and have a capacity of `usize::MAX`.
 
 ## Optional features

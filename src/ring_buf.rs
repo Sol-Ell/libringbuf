@@ -166,6 +166,8 @@ impl<T> RingBuf<T> {
     /// The slice has length `capacity() - len()`. Write elements starting at
     /// the first slot, then use [`set_len`](Self::set_len) to include them in
     /// the buffer. The buffer does not drop values left in spare capacity.
+    /// To fill spare slots safely from a slice, use
+    /// [`extend_from_slice_within_capacity`](Self::extend_from_slice_within_capacity).
     ///
     /// # Examples
     ///
@@ -755,69 +757,57 @@ impl<T> RingBuf<T> {
         T: Clone,
     {
         self.reserve(src.len());
-        if src.is_empty() {
-            #[cfg(debug_assertions)]
-            self.debug_assert_invariants();
-            return;
-        }
-        if Self::SIZE == 0 {
-            // Zero-sized elements occupy no storage, but cloning can still
-            // panic and the resulting values must still be owned by the
-            // buffer. Publish one logical element per successful clone; the
-            // write itself touches no memory.
-            for item in src {
-                let value = item.clone();
-                self.len = self.len.checked_add(1).expect("capacity overflow");
-                // SAFETY: `T` is zero-sized, so the dangling mapping pointer is
-                // aligned and `write` performs no memory access. Ownership of
-                // `value` moves into the logical element, and `Drop` later
-                // drops it exactly once.
-                unsafe { self.mapping.as_ptr().write(value) };
-            }
-            #[cfg(debug_assertions)]
-            self.debug_assert_invariants();
-            return;
-        }
+        self.extend_from_slice_within_capacity(src);
+    }
 
-        // `reserve` guarantees room for every source element, and the mirror
-        // makes the spare region starting at `write_index()` one contiguous
-        // span, so the clones can be written directly into that span instead of
-        // going through `push_back` (which re-checks capacity and recomputes
-        // the index per element). A guard publishes the already-written prefix
-        // if a `clone` panics, so those elements stay live instead of leaking.
-        let base = self.mapping.as_ptr();
-        let index = self.write_index();
-        // SAFETY: `reserve` made room for `src.len()` elements, so the slots
-        // starting at `write_index()` are spare and uninitialized. `index` is
-        // below `cap`, and `index + src.len() <= start + cap <= 2 * cap`; an
-        // index at or above `cap` is covered by the second, aliasing mapping
-        // view, so the whole span is one contiguous `MaybeUninit` slice.
-        let spare = unsafe {
-            slice::from_raw_parts_mut(base.add(index).cast::<MaybeUninit<T>>(), src.len())
-        };
-        // Adds the number of completed writes to `len`, even on unwind.
-        struct PublishOnDrop<'a> {
-            len: &'a mut usize,
+    /// Appends as many elements from the start of `src` as fit without growing.
+    ///
+    /// Returns the number of elements appended. Only those elements are cloned.
+    ///
+    /// # Panics
+    ///
+    /// If cloning panics, some elements may already have been appended.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use libringbuf::RingBuf;
+    ///
+    /// let mut buf = RingBuf::with_capacity(2);
+    /// buf.resize(buf.capacity() - 2, 0);
+    /// let n = buf.extend_from_slice_within_capacity(&[1, 2, 3]);
+    /// assert_eq!(n, 2);
+    /// assert!(buf.is_full());
+    /// ```
+    #[inline]
+    pub fn extend_from_slice_within_capacity(&mut self, src: &[T]) -> usize
+    where
+        T: Clone,
+    {
+        // Count only completed writes, including when a clone unwinds.
+        struct PublishOnDrop<'a, T> {
+            ring: &'a mut RingBuf<T>,
             written: usize,
         }
-        impl Drop for PublishOnDrop<'_> {
+        impl<T> Drop for PublishOnDrop<'_, T> {
             fn drop(&mut self) {
-                *self.len += self.written;
+                self.ring.len += self.written;
             }
         }
-        let mut published = PublishOnDrop {
-            len: &mut self.len,
+
+        let mut guard = PublishOnDrop {
+            ring: self,
             written: 0,
         };
-        for (slot, item) in spare.iter_mut().zip(src) {
-            // Evaluates the clone before touching the slot, so a panicking
-            // clone leaves the slot uninitialized and `written` unchanged.
+        for (slot, item) in guard.ring.spare_capacity_mut().iter_mut().zip(src) {
             slot.write(item.clone());
-            published.written += 1;
+            guard.written += 1;
         }
-        drop(published);
+        let written = guard.written;
+        drop(guard);
         #[cfg(debug_assertions)]
         self.debug_assert_invariants();
+        written
     }
 
     /// Prepends clones of the elements in `src` in their original order.
@@ -1764,8 +1754,7 @@ impl<T> RingBuf<T> {
 
     /// Implements [`try_reserve`](Self::try_reserve) and
     /// [`try_reserve_exact`](Self::try_reserve_exact).
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn try_reserve_impl(&mut self, additional: usize, exact: bool) -> Result<(), TryReserveError> {
         let needed = self
             .len
