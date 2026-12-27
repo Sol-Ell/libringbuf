@@ -981,13 +981,7 @@ impl<T> RingBuf<T> {
         }
 
         self.reserve(additional);
-        let cap = self.mapping.len();
-        let start = self.start;
-        let new_start = if start >= additional {
-            start - additional
-        } else {
-            start + cap - additional
-        };
+        let new_start = self.front_index(additional);
         let base = self.mapping.as_ptr();
 
         // Drops the already-written new elements if `f` panics.
@@ -1147,47 +1141,7 @@ impl<T> RingBuf<T> {
     /// Panics if the combined length overflows or the buffer cannot grow.
     /// Both buffers are unchanged on failure.
     pub fn append(&mut self, other: &mut Self) {
-        let count = other.len;
-        if count == 0 {
-            #[cfg(debug_assertions)]
-            {
-                self.debug_assert_invariants();
-                other.debug_assert_invariants();
-            }
-            return;
-        }
-        self.reserve(count);
-        if Self::SIZE == 0 {
-            self.len = self
-                .len
-                .checked_add(count)
-                .expect("capacity overflow while appending");
-        } else {
-            let physical = self.write_index();
-            // SAFETY: `reserve` above guarantees capacity for `count` more
-            // elements, so `physical .. physical + count` lies inside the live
-            // mirrored mapping (the spare region). The source span owned by
-            // `other` is the same number of initialized elements inside
-            // `other`'s distinct reservation. The two reservations cannot
-            // overlap, so `copy_nonoverlapping` is correct; ownership moves
-            // bitwise and no destructor runs. The `Self::SIZE == 0` branch
-            // above avoids any pointer arithmetic for zero-sized types.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    other.mapping.as_ptr().add(other.start),
-                    self.mapping.as_ptr().add(physical),
-                    count,
-                );
-            }
-            self.len += count;
-        }
-        other.len = 0;
-        other.start = 0;
-        #[cfg(debug_assertions)]
-        {
-            self.debug_assert_invariants();
-            other.debug_assert_invariants();
-        }
+        self.move_from(other, false);
     }
 
     /// Moves the elements of `other` to the front of this buffer in order,
@@ -1198,30 +1152,47 @@ impl<T> RingBuf<T> {
     /// Panics if the combined length overflows or the buffer cannot grow.
     /// Both buffers are unchanged on failure.
     pub fn prepend(&mut self, other: &mut Self) {
+        self.move_from(other, true);
+    }
+
+    fn move_from(&mut self, other: &mut Self, at_front: bool) {
         let count = other.len;
         if count == 0 {
             return;
         }
-        if Self::SIZE == 0 {
-            self.len = self
-                .len
-                .checked_add(count)
-                .expect("capacity overflow while prepending");
-            other.len = 0;
-            other.start = 0;
-            #[cfg(debug_assertions)]
-            {
-                self.debug_assert_invariants();
-                other.debug_assert_invariants();
-            }
-            return;
-        }
+
+        // Reserve before moving anything. This also checks length overflow
+        // for zero-sized elements, which need only the count transfer.
         self.reserve(count);
-        while let Some(value) = other.pop_back() {
-            self.push_front(value);
+        if Self::SIZE != 0 {
+            let dst = if at_front {
+                self.front_index(count)
+            } else {
+                self.write_index()
+            };
+            // SAFETY: the count slots immediately before or after the live
+            // span are spare. Both spans are contiguous across the mirror
+            // boundary and the two buffers own distinct mappings. After the
+            // copy only self owns the moved elements.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    other.as_slice().as_ptr(),
+                    self.mapping.as_ptr().add(dst),
+                    count,
+                );
+            }
+            if at_front {
+                self.start = dst;
+            }
         }
+        self.len += count;
+        other.len = 0;
+        other.start = 0;
         #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
+        {
+            self.debug_assert_invariants();
+            other.debug_assert_invariants();
+        }
     }
 
     /// Inserts `value` at `index`, preserving the order of the other elements.
@@ -1238,43 +1209,15 @@ impl<T> RingBuf<T> {
             "insertion index (is {index}) should be <= len (is {})",
             self.len
         );
-        if self.is_full() {
-            self.reserve(1);
-        }
-        if Self::SIZE == 0 {
-            // Every logical position of a zero-sized buffer holds the same
-            // value, so an append is indistinguishable from an insertion.
+        // A push provides an initialized slot before rotating the shorter
+        // side. This works even when growth moves the existing elements.
+        if index < self.len - index {
+            self.push_front(value);
+            self.as_mut_slice()[..=index].rotate_left(1);
+        } else {
             self.push_back(value);
-            return;
+            self.as_mut_slice()[index..].rotate_right(1);
         }
-        let physical = self.start + index;
-        let count = self.len - index;
-        // SAFETY: `reserve` above guarantees a spare slot, so `start < cap`
-        // and `start + len + 1 <= 2 * cap`: the initialized source span
-        // `physical .. physical + count` and the destination span one element
-        // later both lie inside the live mirrored mapping. `ptr::copy` is used
-        // because the spans overlap; it behaves like `memmove`. The only
-        // destination slot that is not also a source slot is the spare write
-        // slot at logical `start + len`; when the span crosses the seam its
-        // physical index is `start + len - cap`, which is below `start` (the
-        // buffer is not full), so it cannot alias a source element that has
-        // not been read yet. Ownership moves bitwise and no destructor runs.
-        // Zero-sized types took the branch above.
-        unsafe {
-            let base = self.mapping.as_ptr();
-            ptr::copy(base.add(physical), base.add(physical + 1), count);
-        }
-        // SAFETY: after the shift, `physical` holds the element that used to
-        // be at `physical + 1`, or is the spare write slot when `index == len`.
-        // Either way it is not a live element any more, so `ptr::write`
-        // initializes it without dropping anything. The slot is inside the
-        // live mapping and properly aligned.
-        unsafe {
-            self.mapping.as_ptr().add(physical).write(value);
-        }
-        self.len += 1;
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
     }
 
     /// Removes and returns the element at `index`, preserving the order of the
@@ -1294,37 +1237,14 @@ impl<T> RingBuf<T> {
             "removal index (is {index}) should be < len (is {})",
             self.len
         );
-        if Self::SIZE == 0 {
-            // Every element of a zero-sized buffer is the same value, so
-            // removing any logical position matches popping an end.
-            return self
-                .pop_back()
-                .expect("len is non-zero after the bounds check");
+        // Rotate the selected element to the nearer end, then move it out.
+        if index < self.len - index - 1 {
+            self.as_mut_slice()[..=index].rotate_right(1);
+            self.pop_front().expect("index is in bounds")
+        } else {
+            self.as_mut_slice()[index..].rotate_left(1);
+            self.pop_back().expect("index is in bounds")
         }
-        let physical = self.start + index;
-        let count = self.len - index - 1;
-        // SAFETY: `physical` lies inside the initialized span `start .. start +
-        // len` of the live mirrored mapping, so it holds a live element.
-        // `ptr::read` moves that element out and leaves the slot spare without
-        // running its destructor.
-        let value = unsafe { self.mapping.as_ptr().add(physical).read() };
-        // SAFETY: the tail source span `physical + 1 .. physical + 1 + count`
-        // and its one-earlier destination span are both inside the initialized
-        // logical span, so `ptr::copy` may move them as overlapping regions
-        // (it behaves like `memmove`). The first source element was already
-        // moved out by `read`; the remaining elements are moved bitwise, so
-        // each live value still appears once and no destructor runs.
-        unsafe {
-            let base = self.mapping.as_ptr();
-            ptr::copy(base.add(physical + 1), base.add(physical), count);
-        }
-        self.len -= 1;
-        if self.len == 0 {
-            self.start = 0;
-        }
-        #[cfg(debug_assertions)]
-        self.debug_assert_invariants();
-        value
     }
 
     /// Like [`remove`](Self::remove), but returns `None` and leaves the buffer
@@ -1731,6 +1651,17 @@ impl<T> RingBuf<T> {
         );
     }
 
+    /// Index of the first of `count` spare slots before the current front.
+    #[inline]
+    fn front_index(&self, count: usize) -> usize {
+        debug_assert!(Self::SIZE != 0 && count <= self.capacity() - self.len);
+        if count <= self.start {
+            self.start - count
+        } else {
+            self.capacity() - (count - self.start)
+        }
+    }
+
     /// Returns the index at which the next written element is stored.
     #[inline]
     fn write_index(&self) -> usize {
@@ -1771,12 +1702,7 @@ impl<T> RingBuf<T> {
     fn write_front(&mut self, value: T) -> usize {
         debug_assert!(!self.is_full(), "write_front requires spare capacity");
         if Self::SIZE != 0 {
-            let cap = self.mapping.len();
-            self.start = if self.start == 0 {
-                cap - 1
-            } else {
-                self.start - 1
-            };
+            self.start = self.front_index(1);
         }
         self.len = self.len.checked_add(1).expect("capacity overflow");
         let index = self.start;

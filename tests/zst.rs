@@ -135,6 +135,24 @@ fn zst_try_push_at_maximum_length_returns_err() {
 }
 
 #[test]
+fn overflowing_bulk_moves_leave_both_buffers_unchanged() {
+    let mut dst = RingBuf::<()>::new();
+    // SAFETY: () is valid without writing any bytes and has no destructor.
+    unsafe { dst.set_len(usize::MAX) };
+    let mut src = RingBuf::new();
+    src.push_back(());
+
+    for transfer in [RingBuf::append, RingBuf::prepend] {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            transfer(&mut dst, &mut src);
+        }));
+        assert!(result.is_err());
+        assert_eq!(dst.len(), usize::MAX);
+        assert_eq!(src.len(), 1);
+    }
+}
+
+#[test]
 fn zst_extend_from_slice_owns_every_clone() {
     let src = [Zst, Zst, Zst];
     let mut b = RingBuf::<Zst>::new();

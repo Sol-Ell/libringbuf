@@ -288,6 +288,36 @@ fn prepend_moves_without_dropping() {
 }
 
 #[test]
+fn wrapped_prepend_and_indexed_edits_keep_each_owner_once() {
+    let tracker = Tracker::default();
+    {
+        let mut dst = RingBuf::with_capacity(8);
+        dst.extend((3..8).map(|i| tracker.item(i)));
+        drop(dst.pop_front());
+
+        let mut src = RingBuf::with_capacity(3);
+        src.push_front(tracker.item(1));
+        src.push_back(tracker.item(2));
+        src.push_back(tracker.item(3));
+        dst.prepend(&mut src);
+        assert!(src.is_empty());
+        assert!(dst.iter().map(|item| item.value).eq(1..8));
+        tracker.assert_live(&dst);
+
+        for index in [0, 2, 4, 6, 7] {
+            dst.insert(index, tracker.item(42));
+            assert_eq!(dst[index].value, 42);
+            tracker.assert_live(&dst);
+            let removed = dst.remove(index);
+            assert_eq!(removed.value, 42);
+            assert!(dst.iter().map(|item| item.value).eq(1..8));
+            tracker.assert_live(dst.iter().chain([&removed]));
+        }
+    }
+    tracker.assert_all_dropped();
+}
+
+#[test]
 fn split_off_front_moves_without_dropping() {
     let n = counter();
     let mut b = RingBuf::new();
