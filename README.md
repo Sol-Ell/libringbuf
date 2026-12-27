@@ -32,6 +32,8 @@ assert_eq!(input.as_slice(), b"second\n");
 
 Use `as_slice()` to read the contents and `as_mut_slice()` to edit them.
 Pushes take amortized constant time and pops take constant time at either end.
+Buffers compare and hash like their readable slices, so you can look up a
+`RingBuf<T>` key in a map using a borrowed `&[T]`.
 
 ## Capacity
 
@@ -53,14 +55,20 @@ All features are off by default.
 
 | Feature | What it adds |
 | --- | --- |
-| `bytes` | `bytes::Buf` and `bytes::BufMut` for `RingBuf<u8>`. Reserve enough space before writing through `BufMut`. |
+| `bytes` | `bytes::Buf` and `bytes::BufMut` for `RingBuf<u8>`. Writes grow the buffer as needed. |
 | `serde` | Serialization and deserialization as a sequence in front-to-back order. |
+| `std` | `std::io::Read`, `BufRead`, and `Write` for `RingBuf<u8>`. Reads consume bytes from the front and writes append at the back. |
 | `zeroize` | `zeroize::Zeroize` for buffers whose elements implement `Zeroize`. |
 
 ```toml
 [dependencies]
-libringbuf = { version = "0.1", features = ["bytes", "serde", "zeroize"] }
+libringbuf = { version = "0.1", features = ["bytes", "std"] }
 ```
+
+With `bytes`, `remaining_mut()` includes space the buffer can grow into.
+Use `capacity() - len()` for the space already available, or `BufMut::limit`
+to cap a write. To handle allocation errors, use `std::io::Write` or call
+`try_reserve` before writing through `BufMut`.
 
 ### Clearing sensitive data
 
@@ -75,8 +83,8 @@ buffer. A panic during zeroization or element destruction can interrupt it.
 
 ## Requirements
 
-`libringbuf` requires Rust 1.85 or newer. It is `no_std` and relies on operating
-system support.
+`libringbuf` requires Rust 1.85 or newer. It is `no_std` by default and
+relies on operating system support.
 
 | Supported platforms | CI coverage |
 | --- | --- |

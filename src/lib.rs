@@ -3,14 +3,18 @@
 #![warn(missing_docs)]
 #![doc = include_str!("../README.md")]
 
-#[cfg(test)]
+#[cfg(feature = "bytes")]
+extern crate alloc;
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
 #[cfg(feature = "bytes")]
-mod buf;
+mod buf_impl;
 mod drain;
 mod error;
 mod into_iter;
+#[cfg(feature = "std")]
+mod io_impl;
 mod mapping;
 mod os;
 mod ring_buf;

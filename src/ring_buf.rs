@@ -1,6 +1,9 @@
 //! Mirrored ring buffer storage, spans, and capacity management.
 
+use core::borrow::{Borrow, BorrowMut};
+use core::cmp::Ordering;
 use core::fmt;
+use core::hash::{Hash, Hasher};
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, needs_drop, size_of};
 use core::ops::{Deref, DerefMut};
 use core::ptr;
@@ -17,6 +20,11 @@ use crate::os::granularity;
 /// A mirrored mapping reserves two views, so a capacity of at most half of
 /// `isize::MAX` keeps every pointer offset within `isize::MAX`.
 const MAX_BYTES: usize = isize::MAX as usize / 2;
+
+/// Largest whole number of allocation units that fits in one view.
+pub(crate) fn max_aligned_bytes(stride: usize) -> usize {
+    (MAX_BYTES / stride) * stride
+}
 
 /// A growable, double-ended queue with contiguous access to its elements.
 ///
@@ -1870,12 +1878,13 @@ impl<T> RingBuf<T> {
         if needed <= self.mapping.len() {
             return Ok(());
         }
-        let target = if exact {
+        // A live allocation fits in MAX_BYTES. Near that limit, doubling
+        // could reject an otherwise valid request for a few more elements.
+        let cap = self.mapping.len();
+        let target = if exact || cap * Self::SIZE > MAX_BYTES / 2 {
             needed
         } else {
-            // Saturating never wraps; a saturated target is rejected by
-            // `checked_capacity` as a capacity overflow.
-            self.mapping.len().saturating_mul(2).max(needed)
+            (cap * 2).max(needed)
         };
         self.grow_to(target)
     }
@@ -1979,7 +1988,7 @@ impl<T> RingBuf<T> {
         let bytes = elements
             .checked_mul(Self::SIZE)
             .ok_or_else(TryReserveError::capacity_overflow)?;
-        let max_bytes = (MAX_BYTES / stride) * stride;
+        let max_bytes = max_aligned_bytes(stride);
         if bytes > max_bytes {
             return Err(TryReserveError::capacity_overflow());
         }
@@ -2105,6 +2114,48 @@ impl<T: PartialEq> PartialEq for RingBuf<T> {
 }
 
 impl<T: Eq> Eq for RingBuf<T> {}
+
+impl<T: PartialOrd> PartialOrd for RingBuf<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.as_slice().partial_cmp(other.as_slice())
+    }
+}
+
+impl<T: Ord> Ord for RingBuf<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl<T: Hash> Hash for RingBuf<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl<T> AsRef<[T]> for RingBuf<T> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> AsMut<[T]> for RingBuf<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T> Borrow<[T]> for RingBuf<T> {
+    fn borrow(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> BorrowMut<[T]> for RingBuf<T> {
+    fn borrow_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
 
 impl<T> Deref for RingBuf<T> {
     type Target = [T];

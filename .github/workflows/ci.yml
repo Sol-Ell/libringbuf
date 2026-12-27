@@ -50,6 +50,8 @@ jobs:
         run: cargo test --locked --features bytes
       - name: Test (serde)
         run: cargo test --locked --features serde
+      - name: Test (std)
+        run: cargo test --locked --features std
       - name: Test (zeroize)
         run: cargo test --locked --features zeroize
       - name: Test (all features)
@@ -74,7 +76,7 @@ jobs:
       # Verify the declared minimum bytes version still compiles and passes.
       - name: Test minimum bytes version
         run: |
-          cargo update -p bytes --precise 1.0.0
+          cargo update -p bytes --precise 1.11.1
           cargo test --locked --features bytes
 
   msrv:
@@ -96,7 +98,7 @@ jobs:
       # `cargo check --lib` does not build dev-dependencies, so serde_json does
       # not constrain this feature check.
       - name: Check optional features on MSRV
-        run: cargo check --locked --lib --no-default-features --features bytes,serde,zeroize
+        run: cargo check --locked --lib --all-features
 
   docker:
     name: docker (debian, alpine, valgrind)
