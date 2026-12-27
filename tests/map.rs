@@ -402,8 +402,20 @@ struct UBig([u8; 65536]);
 #[repr(align(65536))]
 struct ZBig;
 
+// On Windows, realigning the stack to 64 KiB after __chkstk can skip
+// the guard page. Touch the stack with a normally aligned frame first,
+// so the over-aligned temporaries in these tests have committed pages.
+#[cfg(windows)]
+#[inline(never)]
+fn prepare_overaligned_stack() {
+    std::hint::black_box(&mut [0u8; 1024 * 1024]);
+}
+
 #[test]
 fn over_aligned_zst_targets_map_without_panicking() {
+    #[cfg(windows)]
+    prepare_overaligned_stack();
+
     let mut b = RingBuf::<u8>::new();
     b.extend_from_slice(&[1, 2, 3]);
     let out = b.map(|_| ZBig);
@@ -423,6 +435,9 @@ fn over_aligned_zst_targets_map_without_panicking() {
 
 #[test]
 fn over_aligned_output_is_aligned_or_rejected() {
+    #[cfg(windows)]
+    prepare_overaligned_stack();
+
     let mut b = RingBuf::<[u8; 65536]>::with_capacity(1);
     b.push_back([42; 65536]);
     match catch_unwind(AssertUnwindSafe(|| b.map(UBig))) {
