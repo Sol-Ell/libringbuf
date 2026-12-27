@@ -4,11 +4,8 @@
 #   docker compose build valgrind
 #   docker compose run --rm valgrind
 #
-# All test binaries (the library unit tests plus the `model` and `leak`
-# integration tests) are built once with `cargo test --no-run`, then each is run
-# under valgrind. Only definite leaks fail the run: Rust's runtime and the test
-# harness leave "still reachable" allocations that are not leaks, so
-# --errors-for-leak-kinds=definite is required for a meaningful signal.
+# Let Cargo select and run the test binaries so the check works across
+# Cargo versions and artifact directory layouts.
 ARG RUST_VERSION=1.99
 FROM rust:${RUST_VERSION}-bookworm
 
@@ -19,21 +16,6 @@ RUN apt-get update \
 WORKDIR /src
 COPY . .
 
-CMD set -eu; \
-    cargo test --no-run --locked; \
-    found=0; \
-    status=0; \
-    for test_bin in $(find target/debug/deps -maxdepth 1 -type f \
-        \( -name 'libringbuf-*' -o -name 'model-*' -o -name 'leak-*' \) \
-        -perm -u+x); do \
-        found=1; \
-        echo "valgrind: $test_bin"; \
-        valgrind \
-            --leak-check=full \
-            --show-leak-kinds=definite \
-            --errors-for-leak-kinds=definite \
-            --error-exitcode=1 \
-            "$test_bin" --test-threads=1 || status=1; \
-    done; \
-    test "$found" -eq 1; \
-    exit "$status"
+CMD cargo test --locked --no-fail-fast --lib --test model --test leak --test map --test drop \
+    --config 'target."cfg(unix)".runner = "valgrind --leak-check=full --show-leak-kinds=definite --errors-for-leak-kinds=definite --error-exitcode=1"' \
+    -- --test-threads=1
