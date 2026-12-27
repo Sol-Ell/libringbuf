@@ -56,11 +56,10 @@ jobs:
         run: cargo test --locked --features zeroize
       - name: Test (all features)
         run: cargo test --locked --all-features
-      # The README is the crate-level docs, so its examples are doctests.
-      - name: Doctests (default features)
-        run: cargo test --locked --doc
-      - name: Doctests (all features)
-        run: cargo test --locked --doc --all-features
+      # cargo test above also runs doctests, including the README examples.
+      - name: Test release build
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release --all-features
       # A `cargo check` (not `cargo test`) proves the serde impl has no
       # alloc/std dependency; the serde_json dev-dependency unifies std under
       # `cargo test`.
@@ -73,11 +72,18 @@ jobs:
       # The bench target requires `bytes`, so it is compiled explicitly.
       - name: Build benchmarks
         run: cargo bench --locked --no-run --features bytes
-      # Verify the declared minimum bytes version still compiles and passes.
+      # Verify the archive before changing the lockfile for dependency tests.
+      - name: Package and verify the crate
+        if: runner.os == 'Linux'
+        run: cargo package --locked --all-features
       - name: Test minimum bytes version
         run: |
           cargo update -p bytes --precise 1.11.1
           cargo test --locked --features bytes
+      - name: Test minimum zeroize version
+        run: |
+          cargo update -p zeroize --precise 1.7.0
+          cargo test --locked --features zeroize
 
   msrv:
     name: msrv (Rust 1.85)
@@ -88,15 +94,13 @@ jobs:
       - name: Install Rust 1.85
         uses: dtolnay/rust-toolchain@1.85.0
       - uses: Swatinem/rust-cache@v2
-      # criterion 0.7 supports Rust 1.85, so the library tests run on the MSRV
-      # too. If a future dev-dependency needs a newer Rust, fall back to
-      # `cargo build --lib` with a comment naming the excluded dependency.
-      - name: Test library on MSRV
-        run: cargo test --locked --lib
-      - name: Test library without default features on MSRV
-        run: cargo test --locked --lib --no-default-features
-      # `cargo check --lib` does not build dev-dependencies, so serde_json does
-      # not constrain this feature check.
+      - name: Test without default features on MSRV
+        run: cargo test --locked --no-default-features
+      - name: Test all features on MSRV
+        run: cargo test --locked --all-features
+      # Check without dev-dependencies, which can enable std on dependencies.
+      - name: Check no_std integrations on MSRV
+        run: cargo check --locked --lib --features bytes,serde,zeroize
       - name: Check optional features on MSRV
         run: cargo check --locked --lib --all-features
 
