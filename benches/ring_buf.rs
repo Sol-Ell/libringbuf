@@ -31,7 +31,7 @@ use libringbuf::RingBuf;
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
 
-/// The buffer size exercised by every group except `growth`.
+/// The default workload size in bytes.
 const BUFFER: usize = 64 * KIB;
 
 /// Rounds `bytes` up to a whole number of allocation units.
@@ -577,6 +577,62 @@ fn growth_comparison(c: &mut Criterion) {
     group.finish();
 }
 
+/// Time moves in buffers with sufficient capacity. Keep setup and destruction
+/// out of the measured interval, including the first touch of mapped pages.
+fn bulk(c: &mut Criterion) {
+    let data = pattern(BUFFER);
+    let mut group = c.benchmark_group("bulk");
+    group.bench_function("prepend", |b| {
+        b.iter_batched_ref(
+            || {
+                let mut dst = RingBuf::with_capacity(2 * BUFFER);
+                dst.resize(dst.capacity(), 0u8);
+                dst.truncate(BUFFER);
+                let mut src = RingBuf::with_capacity(BUFFER);
+                src.extend_from_slice(&data);
+                (dst, src)
+            },
+            |(dst, src)| {
+                dst.prepend(src);
+                black_box(dst.as_slice());
+            },
+            BatchSize::PerIteration,
+        );
+    });
+
+    for (name, index) in [
+        ("near_front", 8),
+        ("middle", BUFFER / 2),
+        ("near_back", BUFFER - 8),
+    ] {
+        group.bench_function(BenchmarkId::new("insert_remove", name), |b| {
+            let mut ring = RingBuf::with_capacity(BUFFER + 1);
+            ring.extend_from_slice(&data);
+            b.iter(|| {
+                ring.insert(black_box(index), 0xff);
+                black_box(ring.as_slice());
+                black_box(ring.remove(black_box(index)));
+                black_box(ring.as_slice());
+            });
+        });
+    }
+
+    group.bench_function("map_u8_to_u32", |b| {
+        b.iter_batched(
+            || {
+                let mut ring = RingBuf::with_capacity(BUFFER * size_of::<u32>());
+                ring.resize(ring.capacity(), 0u8);
+                ring.clear();
+                ring.extend_from_slice(&data);
+                ring
+            },
+            |ring| black_box(ring.map(u32::from)),
+            BatchSize::PerIteration,
+        );
+    });
+    group.finish();
+}
+
 /// Measures the allocation fallback of `map`; the 8-byte source period is a
 /// power of two and therefore never divisible by the 3-byte target size.
 fn map_fallback(c: &mut Criterion) {
@@ -612,6 +668,7 @@ criterion_group!(
     generic_struct,
     growth,
     growth_comparison,
+    bulk,
     map_fallback,
 );
 criterion_main!(benches);
