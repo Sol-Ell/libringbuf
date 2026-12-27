@@ -22,6 +22,8 @@ impl<T: Zeroize> Zeroize for RingBuf<T> {
             item.zeroize();
         }
         self.clear();
-        self.zeroize_backing();
+        // After clear the spare slice covers the entire backing store.
+        // Spare slots and padding may be uninitialized, so keep MaybeUninit.
+        self.spare_capacity_mut().zeroize();
     }
 }

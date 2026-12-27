@@ -21,6 +21,18 @@ fn zeroize_clears_readable_and_stale_bytes() {
 }
 
 #[test]
+fn zeroize_wipes_unpublished_and_uninitialized_slots() {
+    let mut b = RingBuf::<u32>::with_capacity(2);
+    let spare = b.spare_capacity_mut();
+    spare[0].write(u32::MAX);
+    spare[1] = std::mem::MaybeUninit::uninit();
+    b.zeroize();
+    // SAFETY: zeroize initializes every byte of the backing store to zero.
+    unsafe { b.set_len(2) };
+    assert_eq!(b.as_slice(), &[0, 0]);
+}
+
+#[test]
 fn zeroize_calls_element_zeroize_then_drops_once() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
