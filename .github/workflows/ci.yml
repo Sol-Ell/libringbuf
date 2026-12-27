@@ -43,22 +43,25 @@ jobs:
       # free) but does not run it.
       - name: Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      # Feature matrix: separate steps so a failure names the configuration.
+      # Run the full suite with features off and on. In between, exercise
+      # each integration alone without repeating the two VecDeque models.
       - name: Test (no default features)
         run: cargo test --locked --no-default-features
       - name: Test (bytes)
-        run: cargo test --locked --features bytes
+        run: |
+          cargo test --locked --features bytes --lib
+          cargo test --locked --features bytes --doc
       - name: Test (serde)
-        run: cargo test --locked --features serde
+        run: cargo test --locked --features serde --lib --test serde
       - name: Test (std)
-        run: cargo test --locked --features std
+        run: |
+          cargo test --locked --features std --lib --test io
+          cargo test --locked --features std --doc
       - name: Test (zeroize)
-        run: cargo test --locked --features zeroize
+        run: cargo test --locked --features zeroize --lib --test zeroize
       - name: Test (all features)
         run: cargo test --locked --all-features
-      # cargo test above also runs doctests, including the README examples.
       - name: Test release build
-        if: runner.os == 'Linux'
         run: cargo test --locked --release --all-features
       # A `cargo check` (not `cargo test`) proves the serde impl has no
       # alloc/std dependency; the serde_json dev-dependency unifies std under
@@ -79,11 +82,12 @@ jobs:
       - name: Test minimum bytes version
         run: |
           cargo update -p bytes --precise 1.11.1
-          cargo test --locked --features bytes
+          cargo test --locked --features bytes --lib
+          cargo test --locked --features bytes --doc
       - name: Test minimum zeroize version
         run: |
           cargo update -p zeroize --precise 1.7.0
-          cargo test --locked --features zeroize
+          cargo test --locked --features zeroize --lib --test zeroize
 
   msrv:
     name: msrv (Rust 1.85)
