@@ -1,6 +1,9 @@
 use core::fmt;
 
-/// Error returned by fallible capacity operations.
+/// The buffer could not reserve the requested capacity.
+///
+/// The requested size may be too large, the element alignment may be
+/// unsupported, or the operating system may have refused the allocation.
 pub struct TryReserveError {
     pub(crate) kind: TryReserveErrorKind,
 }

@@ -4,16 +4,11 @@ use core::iter::FusedIterator;
 
 use crate::RingBuf;
 
-/// An owning iterator over the readable elements of a [`RingBuf`].
+/// An iterator that takes ownership of a [`RingBuf`] and yields its elements
+/// from front to back.
 ///
-/// Elements are yielded in logical order, from the front of the buffer to its
-/// back. [`next_back`](DoubleEndedIterator::next_back) pops from the other
-/// end, so the iterator is double-ended; it is also an [`ExactSizeIterator`]
-/// and a [`FusedIterator`].
-///
-/// The iterator owns the buffer and its allocation for as long as it lives.
-/// Iteration itself never allocates. It is `Send` when `T: Send` and `Sync`
-/// when `T: Sync`, inheriting the buffer's conditional bounds.
+/// Use [`next_back`](DoubleEndedIterator::next_back) to take an element from
+/// the back. Dropping the iterator drops the remaining elements.
 pub struct IntoIter<T> {
     buf: RingBuf<T>,
 }
@@ -63,7 +58,7 @@ impl<T> ExactSizeIterator for IntoIter<T> {
 
 impl<T> FusedIterator for IntoIter<T> {}
 
-/// Consumes the buffer and yields its readable elements as owned [`IntoIter`].
+/// Consumes the buffer and yields its elements by value.
 impl<T> IntoIterator for RingBuf<T> {
     type Item = T;
     type IntoIter = IntoIter<T>;

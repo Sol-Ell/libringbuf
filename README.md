@@ -1,50 +1,17 @@
 # libringbuf
 
-A `VecDeque`-shaped ring buffer whose readable and spare regions are each
-always one contiguous slice.
+`RingBuf<T>` is a growable ring buffer. You can push and pop at either end and
+borrow all the elements as **one contiguous slice**, even when the data wraps
+around. The spare capacity is also available as one slice for bulk writes.
 
-## Introduction
-
-A conventional ring buffer wraps around its backing storage, so its readable
-and free regions can each be split into two slices. Every parser, vectored I/O
-call, and bulk copy then has to handle the split or move data to the front.
-`libringbuf` removes that choice: the readable elements are always one `&[T]`
-and the spare capacity is always one `&mut [MaybeUninit<T>]`, even when the
-logical contents wrap.
-
-The collection surface is familiar: push and pop at both ends, indexing,
-`insert`/`remove`, `drain`, `retain`, `resize`, `split_off`, `append`,
-`extend_from_slice`, front-side counterparts such as `prepend` and
-`truncate_front`, and iterators. Slice operations are available through
-`Deref`/`DerefMut`.
-
-The main benefits are one-span reads and writes, amortized O(1) pushes and
-pops at both ends, no copy-to-front fallback, and support for any `T`, including
-`Drop` types and zero-sized types. The main costs are two times the virtual
-address space, one backing allocation per buffer, the platform and fork
-restrictions, a capacity that may exceed the request, an alignment limit for
-some element types, and a single-owner design rather than a concurrent queue.
+For example, a parser can read a complete message from the slice and discard
+it while keeping the start of the next message in the buffer.
 
 ## Install
-
-Add `libringbuf` to your `Cargo.toml`.
 
 ```toml
 [dependencies]
 libringbuf = "0.1"
-```
-
-The optional integrations are off by default:
-
-| Feature | Default | Adds |
-| --- | --- | --- |
-| `bytes` | off | `bytes::Buf` and `bytes::BufMut` for `RingBuf<u8>` |
-| `serde` | off | `Serialize` and `Deserialize` for `RingBuf<T>` |
-| `zeroize` | off | `zeroize::Zeroize` for `RingBuf<T>` |
-
-```toml
-[dependencies]
-libringbuf = { version = "0.1", features = ["bytes", "serde", "zeroize"] }
 ```
 
 ## Quick start
@@ -52,96 +19,80 @@ libringbuf = { version = "0.1", features = ["bytes", "serde", "zeroize"] }
 ```rust
 use libringbuf::RingBuf;
 
-#[derive(Debug, PartialEq)]
-struct Event {
-    id: u32,
-    kind: u8,
-}
+let mut input = RingBuf::new();
+input.extend_from_slice(b"first\nsec");
 
-let mut events: RingBuf<Event> = RingBuf::with_capacity(4);
-events.push_back(Event { id: 1, kind: 0 });
-events.push_back(Event { id: 2, kind: 7 });
-events.push_front(Event { id: 0, kind: 1 });
+let end = input.iter().position(|&byte| byte == b'\n').unwrap();
+assert_eq!(&input[..end], b"first");
+input.drain(..=end);
 
-assert_eq!(events.len(), 3);
-assert_eq!(events.front().map(|event| event.id), Some(0));
-assert_eq!(events.pop_back().map(|event| event.id), Some(2));
-assert_eq!(events.as_slice(), &[Event { id: 0, kind: 1 }, Event { id: 1, kind: 0 }]);
+input.extend_from_slice(b"ond\n");
+assert_eq!(input.as_slice(), b"second\n");
 ```
 
-The full surface, with examples, is in the generated rustdoc: run
-`cargo doc --open`.
+Use `as_slice()` to read the contents and `as_mut_slice()` to edit them.
+Pushes take amortized constant time and pops take constant time at either end.
 
-## Zeroize
+## Capacity
 
-With the `zeroize` feature, `RingBuf<T: Zeroize>` implements
-`zeroize::Zeroize`. `zeroize()` zeroizes every readable element, drops it, and
-then overwrites the whole backing store with zeros, including spare capacity and
-bytes left by earlier pops or truncations. Afterwards `len()` is zero and
-capacity is retained; zero-sized buffers have no backing store to wipe.
+Capacity counts elements. `with_capacity(n)` provides room for at least `n`
+elements. Check `capacity()` for the actual amount. A buffer can reserve more
+virtual address space than the data it holds, which matters for large buffers
+or when you create many small ones.
 
-The wipe is best effort: memory from earlier reallocations, values moved out of
-the buffer, and data left by a panicking `Zeroize` or destructor may not be
-wiped. Add `zeroize` to your own dependencies to call the trait; use
-`zeroize::Zeroizing<RingBuf<T>>` when the wipe should run automatically on drop.
+- Use `try_with_capacity`, `try_reserve`, or `try_reserve_exact` to handle
+  allocation failures, capacity overflow, or unsupported element alignment
+  through `TryReserveError`.
+- Use `try_push_back_within_capacity` or `try_push_front_within_capacity` to
+  avoid growing the buffer. Both return the value if the buffer is full.
+- Zero-sized elements require no allocation and have a capacity of `usize::MAX`.
 
-## Capacity, alignment, and ZSTs
+## Optional features
 
-- Capacity is counted in elements. For `RingBuf<u8>` it is also the capacity in
-  bytes; for other types the byte capacity is `capacity() * size_of::<T>()`.
-- A request reserves at least the requested number of elements, but the actual
-  capacity may be larger. `with_capacity(1)` may allocate more than one
-  element's worth of space.
-- Some element types with very large alignment are not supported. Construction
-  and reservation fail with `TryReserveError`: the infallible methods panic,
-  while the `try_*` methods return the error. A zero-capacity buffer still
-  works.
-- Zero-sized types: a buffer whose element type is zero-sized never allocates,
-  even when over-aligned. Its `capacity()` is `usize::MAX`, and it is limited
-  only by the length counter. A `map` from a zero-sized source to a
-  non-zero-sized target still allocates for the destination.
-- Use the `try_*` constructors and reservation methods when allocation failure
-  must be handled instead of panicking.
+All features are off by default.
 
-## Fork is not supported
-
-Fork is not a supported buffer lifetime. Create buffers after `fork()`, in the
-process that will use them, and never use one buffer in both the parent and the
-child.
-
-## Platform support
-
-| Platform | Status |
+| Feature | What it adds |
 | --- | --- |
-| Linux | Supported; native CI tests |
-| Android | Supported; compile-checked |
-| macOS | Supported; native CI tests |
-| FreeBSD | Supported; compile-checked |
-| NetBSD / OpenBSD / DragonFly BSD | Supported |
-| Windows 10 1803+ / Server 2016+ | Supported; native CI tests |
+| `bytes` | `bytes::Buf` and `bytes::BufMut` for `RingBuf<u8>`. Reserve enough space before writing through `BufMut`. |
+| `serde` | Serialization and deserialization as a sequence in front-to-back order. |
+| `zeroize` | `zeroize::Zeroize` for buffers whose elements implement `Zeroize`. |
 
-NetBSD, OpenBSD, and DragonFly BSD have no CI coverage. Unsupported targets,
-including wasm, iOS/tvOS/watchOS, and bare metal, are rejected at compile time.
+```toml
+[dependencies]
+libringbuf = { version = "0.1", features = ["bytes", "serde", "zeroize"] }
+```
 
-The library is `#![no_std]` and uses `core` plus platform support code. Tests
-and benchmarks use `std`.
+### Clearing sensitive data
 
-## MSRV
+With the `zeroize` feature, call `zeroize()` to wipe the elements and the
+buffer's current storage, including spare capacity. The buffer is then empty
+and retains its capacity. To call the method, add `zeroize` to your dependencies
+and import `zeroize::Zeroize`. For automatic wiping on drop, use
+`zeroize::Zeroizing<RingBuf<T>>`.
 
-Rust 1.85 or newer, on stable. The crate uses edition 2024.
+The wipe cannot reach earlier allocations or values already moved out of the
+buffer. A panic during zeroization or element destruction can interrupt it.
+
+## Requirements
+
+`libringbuf` requires Rust 1.85 or newer. It is `no_std` and relies on operating
+system support.
+
+| Supported platforms | CI coverage |
+| --- | --- |
+| Linux, macOS, Windows 10 1803+ and Windows Server 2016+ | Native tests |
+| Android, FreeBSD | Compile checks |
+| NetBSD, OpenBSD, DragonFly BSD | No CI coverage |
+
+Other targets are unsupported.
+
+**Fork restriction.** Use a buffer only in the process that created it.
+After `fork()`, the child must create its own buffers.
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0][apache] or [MIT
-license][mit], at your option. The full texts are in `LICENSE-APACHE` and
-`LICENSE-MIT`.
-
-## Developer documentation
-
-This README and the generated rustdoc are the user-facing documentation. The
-design and implementation plans under `docs/superpowers/` are developer notes
-for people modifying this crate, not part of the public API. They may change
-without notice, so users should not rely on them.
+Licensed under either the [Apache License, Version 2.0][apache] or the
+[MIT license][mit], at your option.
 
 [apache]: https://www.apache.org/licenses/LICENSE-2.0
 [mit]: https://opensource.org/licenses/MIT

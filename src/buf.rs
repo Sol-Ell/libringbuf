@@ -4,6 +4,7 @@ use bytes::buf::UninitSlice;
 
 use crate::RingBuf;
 
+/// `Buf::chunk` returns all readable bytes in one slice.
 impl bytes::Buf for RingBuf<u8> {
     fn remaining(&self) -> usize {
         self.len()
@@ -24,6 +25,8 @@ impl bytes::Buf for RingBuf<u8> {
     }
 }
 
+/// Writes through `bytes::BufMut` can panic if they exceed the available
+/// space. Use [`RingBuf::reserve`] before writing if needed.
 // SAFETY: `BufMut`'s contract only requires that `chunk_mut` and `advance_mut`
 // agree on the amount of writable memory. `remaining_mut` is exactly the spare
 // capacity, `chunk_mut` is exactly that spare region as one `UninitSlice`, and

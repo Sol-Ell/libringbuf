@@ -18,21 +18,19 @@ use crate::os::granularity;
 /// `isize::MAX` keeps every pointer offset within `isize::MAX`.
 const MAX_BYTES: usize = isize::MAX as usize / 2;
 
-/// A growable ring buffer whose readable and spare regions are each one
-/// contiguous slice.
+/// A growable, double-ended queue with contiguous access to its elements.
 ///
-/// The readable elements are always exposed as one contiguous slice through
-/// [`as_slice`](Self::as_slice), even when the logical region would wrap in a
-/// conventional ring buffer. Likewise,
-/// [`spare_capacity_mut`](Self::spare_capacity_mut) exposes every spare slot as
-/// one contiguous `MaybeUninit` slice.
+/// [`as_slice`](Self::as_slice) returns all elements in front-to-back order
+/// as a single slice, even when the data wraps around.
+/// [`spare_capacity_mut`](Self::spare_capacity_mut) gives you all unused slots
+/// in a single slice.
 ///
-/// Capacity is expressed in elements. A requested capacity may be rounded up,
-/// so [`capacity`](Self::capacity) can be larger than the request. Zero-sized
-/// element types never allocate and report `usize::MAX` capacity.
+/// [`capacity`](Self::capacity) counts elements and can exceed the requested
+/// amount. Zero-sized elements require no allocation and have a capacity of
+/// `usize::MAX`.
 ///
-/// A buffer must be created and used in the same process. Using one buffer in
-/// both a parent and a forked child is not supported.
+/// Use a buffer only in the process that created it. After `fork()`, the
+/// child must create its own buffers.
 pub struct RingBuf<T> {
     mapping: Mapping<T>,
     start: usize, // element index
@@ -45,10 +43,9 @@ impl<T> RingBuf<T> {
     /// The alignment of one element in bytes.
     const ALIGN: usize = align_of::<T>();
 
-    /// Creates an empty buffer with capacity zero and no allocation.
+    /// Creates an empty buffer without allocating.
     ///
-    /// For a zero-sized `T` the capacity is `usize::MAX`, but no allocation is
-    /// performed.
+    /// Its capacity is zero, or `usize::MAX` for zero-sized elements.
     pub fn new() -> Self {
         Self {
             mapping: Mapping::empty(),
@@ -59,27 +56,24 @@ impl<T> RingBuf<T> {
 
     /// Creates an empty buffer with capacity for at least `capacity` elements.
     ///
-    /// The actual capacity may be larger than requested. A `capacity` of zero
-    /// performs no allocation.
+    /// The actual capacity may be larger. A request of zero is equivalent to
+    /// [`new`](Self::new).
     ///
     /// # Panics
     ///
-    /// Panics if the requested capacity cannot be provided, including capacity
-    /// overflow, an unsupported element alignment, or an allocation failure.
+    /// Panics if the request fails. Use [`try_with_capacity`](Self::try_with_capacity)
+    /// to handle the error.
     pub fn with_capacity(capacity: usize) -> Self {
         Self::try_with_capacity(capacity).unwrap_or_else(|err| panic!("{err}"))
     }
 
-    /// Creates an empty buffer with capacity for at least `capacity` elements.
-    ///
-    /// This is the fallible form of [`with_capacity`](Self::with_capacity).
-    /// A `capacity` of zero performs no allocation and cannot fail.
+    /// Tries to create an empty buffer with room for at least `capacity`
+    /// elements. A request of zero always succeeds.
     ///
     /// # Errors
     ///
-    /// Returns [`TryReserveError`] if the requested capacity cannot be
-    /// provided, including capacity overflow, an unsupported element alignment,
-    /// or an allocation failure (including unsupported platforms).
+    /// Returns [`TryReserveError`] if the capacity overflows, the element
+    /// alignment is unsupported, or the allocation fails.
     pub fn try_with_capacity(capacity: usize) -> Result<Self, TryReserveError> {
         if capacity == 0 || Self::SIZE == 0 {
             // `Mapping::empty` carries `usize::MAX` for zero-sized types.
@@ -100,7 +94,7 @@ impl<T> RingBuf<T> {
         self.len
     }
 
-    /// Returns the total number of elements the buffer can hold.
+    /// Returns the number of elements the buffer can hold without growing.
     #[inline]
     pub fn capacity(&self) -> usize {
         self.mapping.len()
@@ -112,11 +106,9 @@ impl<T> RingBuf<T> {
         self.len == 0
     }
 
-    /// Returns `true` if the number of readable elements equals the capacity.
+    /// Returns `true` if there is no spare capacity.
     ///
-    /// An empty zero-capacity buffer is considered full, matching the
-    /// `len == capacity` definition used by `VecDeque`. A zero-sized-type
-    /// buffer is full only at `len == usize::MAX`.
+    /// A buffer with zero capacity is both empty and full.
     #[inline]
     pub fn is_full(&self) -> bool {
         self.len == self.mapping.len()
@@ -163,11 +155,22 @@ impl<T> RingBuf<T> {
 
     /// Returns all spare slots as one contiguous slice of `MaybeUninit<T>`.
     ///
-    /// The length is `capacity() - len()`, and the slice is empty when the
-    /// buffer [`is_full`](Self::is_full). A caller may initialize any prefix
-    /// with [`MaybeUninit::write`] and then publish it with `set_len`
-    /// (`Self::set_len`). Slots that are written but not published remain
-    /// unpublished spare capacity, and overwriting them later is fine.
+    /// The slice has length `capacity() - len()`. Write elements starting at
+    /// the first slot, then use [`set_len`](Self::set_len) to include them in
+    /// the buffer. The buffer does not drop values left in spare capacity.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use libringbuf::RingBuf;
+    ///
+    /// let mut buf = RingBuf::with_capacity(2);
+    /// buf.push_back(10);
+    /// buf.spare_capacity_mut()[0].write(20);
+    /// // SAFETY: Both slots are initialized and the capacity is at least two.
+    /// unsafe { buf.set_len(2) };
+    /// assert_eq!(buf.as_slice(), &[10, 20]);
+    /// ```
     #[inline]
     pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
         let spare = self.mapping.len() - self.len;
@@ -188,27 +191,18 @@ impl<T> RingBuf<T> {
         }
     }
 
-    /// Sets the number of readable elements, publishing or abandoning slots.
+    /// Sets the number of elements in the buffer.
     ///
-    /// Growing requires the first `new_len - len` spare slots to hold
-    /// initialized `T` values, for example after writing through
-    /// [`spare_capacity_mut`](Self::spare_capacity_mut). For a zero-sized `T`,
-    /// growing requires `T` to be inhabited; every value of a zero-sized `T`
-    /// is then the same value.
-    ///
-    /// Shrinking does **not** drop the abandoned elements; they leak, exactly
-    /// as they do with `Vec::set_len`. [`truncate`](Self::truncate),
-    /// [`clear`](Self::clear), and the dropping operations are the safe forms.
+    /// See [`spare_capacity_mut`](Self::spare_capacity_mut) for an example of
+    /// adding elements this way. Reducing the length skips destructors and can
+    /// leak resources. Use [`truncate`](Self::truncate) to drop removed elements.
     ///
     /// # Safety
     ///
-    /// `new_len` must be at most [`capacity`](Self::capacity). If
-    /// `new_len > len`, every newly published slot must contain an initialized
-    /// value of `T`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `new_len` is greater than the capacity.
+    /// - `new_len` must not exceed [`capacity()`](Self::capacity).
+    /// - When growing, every slot in `len()..new_len` must already contain a
+    ///   valid, initialized `T`. This also applies to zero-sized types, which
+    ///   must have at least one possible value.
     #[inline]
     pub unsafe fn set_len(&mut self, new_len: usize) {
         let cap = self.mapping.len();
@@ -513,13 +507,10 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
-    /// Keeps the last `len` readable elements, dropping the rest.
+    /// Keeps the last `len` elements, dropping the rest.
     ///
-    /// Does nothing if `len` is greater than or equal to the current
-    /// [`len`](Self::len). The capacity is retained and no allocation is
-    /// performed. This is the front-side counterpart of
-    /// [`truncate`](Self::truncate). If an element destructor panics, the length
-    /// has already been reduced and the buffer remains valid.
+    /// Does nothing if the buffer already contains `len` or fewer elements.
+    /// The capacity is retained.
     pub fn truncate_front(&mut self, len: usize) {
         if len >= self.len {
             return;
@@ -593,17 +584,14 @@ impl<T> RingBuf<T> {
         (base, front, back)
     }
 
-    /// Retains only the elements for which `f` returns `true`.
+    /// Keeps the elements for which `f` returns `true`.
     ///
-    /// Elements are visited in logical order and the surviving elements keep
-    /// their relative order. Rejected elements are dropped as they are found.
-    /// The capacity is unchanged.
+    /// Visits each element once from front to back, preserving the order of
+    /// the remaining elements and the buffer's capacity.
     ///
     /// # Panics
     ///
-    /// Panics if `f` panics. Rejected elements found before the panic are
-    /// dropped; the kept elements, the element being examined, and the elements
-    /// not yet examined remain in order, and no element is dropped twice.
+    /// If `f` or a destructor panics, the buffer may be partially updated.
     pub fn retain<F>(&mut self, mut f: F)
     where
         F: FnMut(&T) -> bool,
@@ -611,19 +599,12 @@ impl<T> RingBuf<T> {
         self.retain_mut(|value| f(value));
     }
 
-    /// Retains only the elements for which `f` returns `true`, allowing `f` to
-    /// mutate the values it keeps.
-    ///
-    /// Elements are visited in logical order and the surviving elements keep
-    /// their relative order. Rejected elements are dropped as they are found.
-    /// The capacity is unchanged. For a zero-sized `T`, only the element count
-    /// changes, but `f` is still called once per element.
+    /// Like [`retain`](Self::retain), but allows `f` to modify each element
+    /// before deciding whether to keep it.
     ///
     /// # Panics
     ///
-    /// Panics if `f` panics. Rejected elements found before the panic are
-    /// dropped; the kept elements, the element being examined, and the elements
-    /// not yet examined remain in order, and no element is dropped twice.
+    /// If `f` or a destructor panics, the buffer may be partially updated.
     pub fn retain_mut<F>(&mut self, mut f: F)
     where
         F: FnMut(&mut T) -> bool,
@@ -782,13 +763,12 @@ impl<T> RingBuf<T> {
         }
     }
 
-    /// Appends a clone of every element in `src` to the back of the buffer,
-    /// growing if needed.
+    /// Appends clones of the elements in `src` in their original order.
     ///
     /// # Panics
     ///
-    /// Panics if growing fails, or if `T::clone` panics. If a clone panics, the
-    /// elements cloned before it remain in the buffer.
+    /// Panics if the buffer cannot grow. If cloning panics, some elements may
+    /// already have been appended.
     #[inline]
     pub fn extend_from_slice(&mut self, src: &[T])
     where
@@ -860,17 +840,12 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
-    /// Prepends a clone of every element in `src` to the front of the buffer.
-    ///
-    /// The elements keep their original order. Does nothing if `src` is empty.
-    /// The buffer grows if it does not have room.
+    /// Prepends clones of the elements in `src` in their original order.
     ///
     /// # Panics
     ///
-    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if
-    /// `T::clone` panics. If a clone panics, some elements may already have been
-    /// prepended; the buffer remains valid. For a zero-sized `T`, the combined
-    /// length is checked before cloning and overflow panics.
+    /// Panics if the buffer cannot grow. If cloning panics, some elements may
+    /// already have been prepended.
     pub fn prepend_from_slice(&mut self, src: &[T])
     where
         T: Clone,
@@ -891,20 +866,15 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
-    /// Resizes the buffer to `new_len` elements.
+    /// Resizes the buffer to `new_len` elements at the back.
     ///
-    /// If `new_len` is greater than [`len`](Self::len), the buffer is extended
-    /// with clones of `value`: like `VecDeque::resize`, every new slot except the
-    /// last receives a clone, and the owned `value` fills the last one. Growth
-    /// costs O(`k`) element moves when no reallocation is needed, where `k` is
-    /// the number of new elements. If `new_len` is smaller, the excess tail is
-    /// shortened and dropped.
+    /// Growing fills new slots with `value`, cloning it as needed. Shrinking
+    /// drops elements from the back.
     ///
     /// # Panics
     ///
-    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if
-    /// `T::clone` panics. If a clone panics, the elements appended before it
-    /// stay in the buffer.
+    /// Panics if the buffer cannot grow. If cloning panics, some new elements
+    /// may remain in the buffer.
     pub fn resize(&mut self, new_len: usize, value: T)
     where
         T: Clone,
@@ -925,20 +895,15 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
-    /// Resizes the buffer to `new_len` elements, calling `f` once per new
-    /// element.
+    /// Resizes the buffer to `new_len` elements at the back.
     ///
-    /// If `new_len` is greater than [`len`](Self::len), the buffer grows and
-    /// each new slot is filled with a value produced by `f`. Growth costs O(`k`)
-    /// element moves when no reallocation is needed, where `k` is the number of
-    /// new elements. If `new_len` is smaller, the excess tail is shortened and
-    /// dropped; `f` is not called.
+    /// Growing calls `f` once per new element and appends the results in call
+    /// order. Shrinking drops elements from the back without calling `f`.
     ///
     /// # Panics
     ///
-    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if `f`
-    /// panics. If `f` panics, the elements produced before it stay in the
-    /// buffer.
+    /// Panics if the buffer cannot grow. If `f` panics, some new elements
+    /// may remain in the buffer.
     pub fn resize_with<F>(&mut self, new_len: usize, mut f: F)
     where
         F: FnMut() -> T,
@@ -957,20 +922,13 @@ impl<T> RingBuf<T> {
 
     /// Resizes the buffer to `new_len` elements at the front.
     ///
-    /// If `new_len` is greater than [`len`](Self::len), the buffer is extended
-    /// at the front with clones of `value`: every new slot except the last
-    /// receives a clone, and the owned `value` fills the slot next to the old
-    /// front. If `new_len` is smaller, the excess front is shortened and
-    /// dropped. Growth costs O(`k`) element moves when no reallocation is
-    /// needed, where `k` is the number of new elements.
+    /// Growing fills new slots with `value`, cloning it as needed. Shrinking
+    /// drops elements from the front.
     ///
     /// # Panics
     ///
-    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if
-    /// `T::clone` panics. If a clone panics, the buffer remains valid; for a
-    /// non-zero-sized `T`, the new elements created so far are dropped and the
-    /// original elements remain. For a zero-sized `T`, some new elements may
-    /// remain, and a combined length that overflows `usize` panics.
+    /// Panics if the buffer cannot grow. If cloning panics, some new elements
+    /// may remain in the buffer.
     pub fn resize_front(&mut self, new_len: usize, value: T)
     where
         T: Clone,
@@ -995,22 +953,31 @@ impl<T> RingBuf<T> {
         });
     }
 
-    /// Resizes the buffer to `new_len` elements at the front, calling `f` once
-    /// per new element.
+    /// Resizes the buffer to `new_len` elements at the front.
     ///
-    /// If `new_len` is greater than [`len`](Self::len), the buffer grows and
-    /// the new slots are filled with values produced by `f` in front-to-back
-    /// order. If `new_len` is smaller, the excess front is shortened and
-    /// dropped; `f` is not called. Growth costs O(`k`) element moves when no
-    /// reallocation is needed, where `k` is the number of new elements.
+    /// Growing calls `f` once per new element. The results appear in call order
+    /// before the original elements. Shrinking drops elements from the front
+    /// without calling `f`.
     ///
     /// # Panics
     ///
-    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if `f`
-    /// panics. If `f` panics, the buffer remains valid; for a non-zero-sized
-    /// `T`, the new elements created so far are dropped and the original
-    /// elements remain. For a zero-sized `T`, some new elements may remain, and
-    /// a combined length that overflows `usize` panics.
+    /// Panics if the buffer cannot grow. If `f` panics, some new elements
+    /// may remain in the buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use libringbuf::RingBuf;
+    ///
+    /// let mut buf = RingBuf::new();
+    /// buf.push_back(3);
+    /// let mut next = 0;
+    /// buf.resize_front_with(3, || {
+    ///     next += 1;
+    ///     next
+    /// });
+    /// assert_eq!(buf.as_slice(), &[1, 2, 3]);
+    /// ```
     pub fn resize_front_with<F>(&mut self, new_len: usize, mut f: F)
     where
         F: FnMut() -> T,
@@ -1092,17 +1059,15 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
-    /// Splits the buffer in two at `at`, returning the tail `at..len`.
+    /// Returns the elements in `at..len()` as a new buffer, leaving the first
+    /// `at` elements in `self`.
     ///
-    /// `self` keeps the elements `0..at`; the returned buffer holds `at..len`
-    /// in the same order and has capacity for at least that many elements. The
-    /// elements are moved between the buffers without cloning or dropping.
+    /// Both buffers preserve the original order.
     ///
     /// # Panics
     ///
-    /// Panics if `at > len`, or if allocating the new buffer fails (see
-    /// [`with_capacity`](Self::with_capacity)). The allocation happens before
-    /// any element is moved, so a failed allocation leaves the buffer unchanged.
+    /// Panics if `at > len()` or the new buffer cannot be allocated. In either
+    /// case, `self` is unchanged.
     pub fn split_off(&mut self, at: usize) -> Self {
         assert!(
             at <= self.len,
@@ -1142,17 +1107,15 @@ impl<T> RingBuf<T> {
         tail
     }
 
-    /// Splits the buffer in two at `at`, returning the head `0..at`.
+    /// Returns the first `at` elements as a new buffer, leaving the elements
+    /// in `at..len()` in `self`.
     ///
-    /// `self` keeps the elements `at..len` in the same order; the returned
-    /// buffer holds `0..at` and has capacity for at least `at` elements. The
-    /// elements are moved between the buffers without cloning or dropping.
+    /// Both buffers preserve the original order.
     ///
     /// # Panics
     ///
-    /// Panics if `at > len`, or if allocating the new buffer fails (see
-    /// [`with_capacity`](Self::with_capacity)). The allocation happens before
-    /// any element is moved, so a failed allocation leaves the buffer unchanged.
+    /// Panics if `at > len()` or the new buffer cannot be allocated. In either
+    /// case, `self` is unchanged.
     pub fn split_off_front(&mut self, at: usize) -> Self {
         assert!(
             at <= self.len,
@@ -1196,17 +1159,13 @@ impl<T> RingBuf<T> {
         head
     }
 
-    /// Moves every element of `other` to the back of this buffer.
-    ///
-    /// The elements are moved without cloning or dropping. `other` keeps its
-    /// capacity and becomes empty. This buffer is grown first if it does not
-    /// have room for the appended elements.
+    /// Moves the elements of `other` to the back of this buffer in order,
+    /// leaving `other` empty.
     ///
     /// # Panics
     ///
-    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if the
-    /// combined length overflows `usize` for a zero-sized `T`. A failed
-    /// reservation leaves both buffers unchanged.
+    /// Panics if the combined length overflows or the buffer cannot grow.
+    /// Both buffers are unchanged on failure.
     pub fn append(&mut self, other: &mut Self) {
         let count = other.len;
         if count == 0 {
@@ -1251,16 +1210,13 @@ impl<T> RingBuf<T> {
         }
     }
 
-    /// Moves every element of `other` to the front of this buffer.
-    ///
-    /// The elements keep their order. `other` keeps its capacity and becomes
-    /// empty. This buffer grows if it does not have room.
+    /// Moves the elements of `other` to the front of this buffer in order,
+    /// leaving `other` empty.
     ///
     /// # Panics
     ///
-    /// Panics if growing fails (see [`reserve`](Self::reserve)), or if the
-    /// combined length overflows for a zero-sized `T`. A failed reservation
-    /// leaves both buffers unchanged.
+    /// Panics if the combined length overflows or the buffer cannot grow.
+    /// Both buffers are unchanged on failure.
     pub fn prepend(&mut self, other: &mut Self) {
         let count = other.len;
         if count == 0 {
@@ -1288,16 +1244,14 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
-    /// Inserts `value` at logical position `index`, shifting later elements
-    /// one place towards the back.
+    /// Inserts `value` at `index`, preserving the order of the other elements.
     ///
-    /// An `index` equal to [`len`](Self::len) appends the value. The buffer is
-    /// grown first if it is full.
+    /// Inserting at [`len()`](Self::len) appends the value. Inserting in the
+    /// middle can take linear time.
     ///
     /// # Panics
     ///
-    /// Panics if `index > len`, or if growing fails (see
-    /// [`reserve`](Self::reserve)).
+    /// Panics if `index > len()` or the buffer cannot grow.
     pub fn insert(&mut self, index: usize, value: T) {
         assert!(
             index <= self.len,
@@ -1343,12 +1297,17 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
-    /// Removes and returns the element at logical position `index`, shifting
-    /// later elements one place towards the front.
+    /// Removes and returns the element at `index`, preserving the order of the
+    /// remaining elements.
+    ///
+    /// This can take linear time. If order does not matter, use
+    /// [`swap_remove_front`](Self::swap_remove_front) or
+    /// [`swap_remove_back`](Self::swap_remove_back) for constant-time removal.
     ///
     /// # Panics
     ///
-    /// Panics if `index >= len`.
+    /// Panics if `index >= len()`. Use [`try_remove`](Self::try_remove) to
+    /// get `None` instead.
     pub fn remove(&mut self, index: usize) -> T {
         assert!(
             index < self.len,
@@ -1388,11 +1347,8 @@ impl<T> RingBuf<T> {
         value
     }
 
-    /// Removes and returns the element at logical position `index`, or `None`
-    /// if `index >= len`.
-    ///
-    /// Unlike [`remove`](Self::remove), this method does not panic for an
-    /// out-of-bounds index; the buffer is left unchanged in that case.
+    /// Like [`remove`](Self::remove), but returns `None` and leaves the buffer
+    /// unchanged if `index` is out of bounds.
     pub fn try_remove(&mut self, index: usize) -> Option<T> {
         if index < self.len {
             Some(self.remove(index))
@@ -1401,21 +1357,16 @@ impl<T> RingBuf<T> {
         }
     }
 
-    /// Removes and returns the element at logical position `index`, replacing
-    /// it with the front element.
+    /// Removes and returns the element at `index`, filling the gap with the
+    /// front element.
     ///
-    /// This is O(1) but does not preserve the order of the remaining elements.
-    ///
-    /// Unlike `VecDeque::swap_remove_front`, which returns `Option<T>`, this
-    /// method returns `T` and panics when `index` is out of bounds. That
-    /// deliberate deviation matches [`remove`](Self::remove) and the rest of
-    /// this buffer's checked-index API. Use
-    /// [`try_swap_remove_front`](Self::try_swap_remove_front) for the
-    /// non-panicking form.
+    /// This takes constant time and may change the order of the remaining
+    /// elements.
     ///
     /// # Panics
     ///
-    /// Panics if `index >= len`.
+    /// Panics if `index >= len()`. Use
+    /// [`try_swap_remove_front`](Self::try_swap_remove_front) to get `None` instead.
     pub fn swap_remove_front(&mut self, index: usize) -> T {
         assert!(
             index < self.len,
@@ -1427,12 +1378,8 @@ impl<T> RingBuf<T> {
             .expect("len is non-zero after the bounds check")
     }
 
-    /// Removes and returns the element at logical position `index`, replacing
-    /// it with the front element, or returns `None` if `index >= len`.
-    ///
-    /// Unlike [`swap_remove_front`](Self::swap_remove_front), this method does
-    /// not panic for an out-of-bounds index; the buffer is left unchanged in
-    /// that case.
+    /// Like [`swap_remove_front`](Self::swap_remove_front), but returns `None`
+    /// and leaves the buffer unchanged if `index` is out of bounds.
     pub fn try_swap_remove_front(&mut self, index: usize) -> Option<T> {
         if index < self.len {
             Some(self.swap_remove_front(index))
@@ -1441,21 +1388,16 @@ impl<T> RingBuf<T> {
         }
     }
 
-    /// Removes and returns the element at logical position `index`, replacing
-    /// it with the back element.
+    /// Removes and returns the element at `index`, filling the gap with the
+    /// back element.
     ///
-    /// This is O(1) but does not preserve the order of the remaining elements.
-    ///
-    /// Unlike `VecDeque::swap_remove_back`, which returns `Option<T>`, this
-    /// method returns `T` and panics when `index` is out of bounds. That
-    /// deliberate deviation matches [`remove`](Self::remove) and the rest of
-    /// this buffer's checked-index API. Use
-    /// [`try_swap_remove_back`](Self::try_swap_remove_back) for the
-    /// non-panicking form.
+    /// This takes constant time and may change the order of the remaining
+    /// elements.
     ///
     /// # Panics
     ///
-    /// Panics if `index >= len`.
+    /// Panics if `index >= len()`. Use
+    /// [`try_swap_remove_back`](Self::try_swap_remove_back) to get `None` instead.
     pub fn swap_remove_back(&mut self, index: usize) -> T {
         assert!(
             index < self.len,
@@ -1468,12 +1410,8 @@ impl<T> RingBuf<T> {
             .expect("len is non-zero after the bounds check")
     }
 
-    /// Removes and returns the element at logical position `index`, replacing
-    /// it with the back element, or returns `None` if `index >= len`.
-    ///
-    /// Unlike [`swap_remove_back`](Self::swap_remove_back), this method does
-    /// not panic for an out-of-bounds index; the buffer is left unchanged in
-    /// that case.
+    /// Like [`swap_remove_back`](Self::swap_remove_back), but returns `None`
+    /// and leaves the buffer unchanged if `index` is out of bounds.
     pub fn try_swap_remove_back(&mut self, index: usize) -> Option<T> {
         if index < self.len {
             Some(self.swap_remove_back(index))
@@ -1484,13 +1422,13 @@ impl<T> RingBuf<T> {
 
     /// Ensures capacity for at least `additional` more elements.
     ///
-    /// May reserve more than requested. Does nothing if the capacity is already
-    /// sufficient. Zero-sized types only require a length overflow check.
+    /// Does nothing if there is already enough space. Otherwise, the buffer
+    /// may reserve extra space for future growth.
     ///
     /// # Panics
     ///
-    /// Panics if the request cannot be satisfied. The previous contents and
-    /// capacity are preserved on failure.
+    /// Panics if the request fails. Use [`try_reserve`](Self::try_reserve) to
+    /// handle the error.
     pub fn reserve(&mut self, additional: usize) {
         if let Err(err) = self.try_reserve(additional) {
             panic!("{err}");
@@ -1499,16 +1437,13 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
-    /// Ensures capacity for at least `additional` more elements, returning an
-    /// error instead of panicking.
-    ///
-    /// May reserve more than requested. Does nothing if the capacity is already
-    /// sufficient. Zero-sized types only require a length overflow check.
+    /// Tries to reserve space for at least `additional` more elements.
+    /// Like [`reserve`](Self::reserve), this may reserve extra space.
     ///
     /// # Errors
     ///
-    /// Returns [`TryReserveError`] if the requested capacity cannot be
-    /// provided. The previous contents and capacity are unchanged on failure.
+    /// Returns [`TryReserveError`] if the requested capacity cannot be provided.
+    /// The contents and capacity are unchanged on failure.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
         let result = self.try_reserve_impl(additional, false);
         #[cfg(debug_assertions)]
@@ -1516,16 +1451,14 @@ impl<T> RingBuf<T> {
         result
     }
 
-    /// Ensures capacity for at least `additional` more elements, asking for the
-    /// minimum capacity required.
+    /// Requests the minimum space needed for `additional` more elements.
     ///
-    /// The resulting capacity may still be larger than `len + additional`.
-    /// Zero-sized types only require a length overflow check.
+    /// The resulting capacity may still exceed `len() + additional`.
     ///
     /// # Panics
     ///
-    /// Panics if the request cannot be satisfied. The previous contents and
-    /// capacity are preserved on failure.
+    /// Panics if the request fails. Use [`try_reserve_exact`](Self::try_reserve_exact)
+    /// to handle the error.
     pub fn reserve_exact(&mut self, additional: usize) {
         if let Err(err) = self.try_reserve_exact(additional) {
             panic!("{err}");
@@ -1534,17 +1467,13 @@ impl<T> RingBuf<T> {
         self.debug_assert_invariants();
     }
 
-    /// Ensures capacity for at least `additional` more elements, asking for the
-    /// minimum capacity required and returning an error instead of panicking.
-    ///
-    /// The resulting capacity may still be larger than `len + additional`.
-    /// Zero-sized types only require a length overflow check. On failure the
-    /// previous contents and capacity are unchanged.
+    /// Tries to reserve the minimum space needed for `additional` more elements.
+    /// The resulting capacity may still exceed `len() + additional`.
     ///
     /// # Errors
     ///
-    /// Returns [`TryReserveError`] if the requested capacity cannot be
-    /// provided.
+    /// Returns [`TryReserveError`] if the requested capacity cannot be provided.
+    /// The contents and capacity are unchanged on failure.
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
         let result = self.try_reserve_impl(additional, true);
         #[cfg(debug_assertions)]
@@ -1552,42 +1481,29 @@ impl<T> RingBuf<T> {
         result
     }
 
-    /// Shrinks the capacity to at least `max(len, min_capacity)`.
+    /// Tries to reduce capacity without going below `min_capacity` or
+    /// discarding elements.
     ///
-    /// Shrinking is best effort: if the buffer is already at or below the
-    /// requested bound, or if the allocation cannot be made smaller, the
-    /// current capacity is kept and the contents are unchanged. It is a no-op
-    /// for zero-sized element types.
+    /// Never increases capacity. The capacity may stay the same.
     pub fn shrink_to(&mut self, min_capacity: usize) {
         let _ = self.try_shrink_to(min_capacity);
         #[cfg(debug_assertions)]
         self.debug_assert_invariants();
     }
 
-    /// Shrinks the capacity as much as possible while keeping all readable
-    /// elements.
-    ///
-    /// This is equivalent to `shrink_to(0)` and, like it, is best effort and a
-    /// no-op for zero-sized element types.
+    /// Tries to release unused capacity. Some spare capacity may remain.
     pub fn shrink_to_fit(&mut self) {
         self.shrink_to(0);
     }
 
-    /// Converts every readable element with `f`, returning a buffer of the new
-    /// element type.
+    /// Consumes the buffer and applies `f` to each element from front to back.
     ///
-    /// Elements are visited and stored in logical order. The result has
-    /// capacity for at least [`len`](Self::len) elements, and the conversion
-    /// may allocate.
-    ///
-    /// If `f` panics, the elements converted before the panic and the
-    /// unconverted source elements are dropped. If a destructor also panics
-    /// during cleanup, the remaining elements may leak, as during a panicking
-    /// `Vec` drop.
+    /// The result contains the converted elements in the same order. The
+    /// conversion may allocate, and the resulting capacity may differ.
     ///
     /// # Panics
     ///
-    /// Panics if the destination cannot be allocated, or if `f` panics.
+    /// Panics if the result cannot be allocated or if `f` panics.
     ///
     /// # Examples
     ///
@@ -2160,16 +2076,11 @@ impl<T> Default for RingBuf<T> {
 }
 
 impl<T: Clone> Clone for RingBuf<T> {
-    /// Clones the readable elements into a new buffer in logical order.
-    ///
-    /// The clone contains the same elements; its capacity may differ from the
-    /// source.
+    /// Clones the elements in order. The new buffer may have a different capacity.
     ///
     /// # Panics
     ///
-    /// Panics if the allocation for the new buffer fails, or if a call to
-    /// `T::clone` panics. If `T::clone` panics, the clones made before it are
-    /// dropped with the partially built buffer and the source is unchanged.
+    /// Panics if allocation fails or an element's `clone` panics.
     fn clone(&self) -> Self {
         let mut out = Self::with_capacity(self.len());
         for item in self.iter() {

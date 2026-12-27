@@ -7,17 +7,10 @@ use core::ptr;
 
 use crate::RingBuf;
 
-/// A draining iterator over a range of a [`RingBuf`].
+/// An iterator over the elements removed by [`RingBuf::drain`].
 ///
-/// Removing the iterator's range lowers [`RingBuf::len`] immediately, so the
-/// buffer stays consistent even if the iterator is forgotten. Dropping the
-/// iterator drops the elements that were not yielded; forgetting it leaks them.
-///
-/// Elements are yielded in logical order, from the front of the range to its
-/// back, and [`next_back`](DoubleEndedIterator::next_back) yields them in
-/// reverse. The iterator is an [`ExactSizeIterator`] and a [`FusedIterator`].
-/// It is deliberately not `#[must_use]`, because dropping it is the meaningful
-/// operation: `buf.drain(..n);` discards a prefix without a warning.
+/// You can take elements from either end. Dropping the iterator drops any
+/// removed elements you haven't taken.
 pub struct Drain<'a, T> {
     /// Keeps the detached range inside a live mapping and excludes any other
     /// access to the buffer until the iterator is dropped.
@@ -161,19 +154,32 @@ impl<T> Drop for Drain<'_, T> {
 }
 
 impl<T> RingBuf<T> {
-    /// Removes the elements in `range` and returns them as a [`Drain`].
+    /// Removes the elements in `range` and yields them from front to back.
     ///
-    /// [`len`](Self::len) shrinks before the iterator yields anything, and the
-    /// remaining elements keep their logical order. A prefix or suffix range is
-    /// O(1); a middle range is O(n). The capacity is unchanged.
+    /// The remaining elements keep their order and the buffer keeps its
+    /// capacity. Creating the iterator takes constant time for a range at
+    /// either end and can take linear time for a range in the middle.
     ///
-    /// Dropping the iterator drops the elements it did not yield. Forgetting it
-    /// leaks them but still leaves the buffer consistent.
+    /// Dropping the iterator discards the rest of the range. Forgetting it
+    /// can leak elements.
     ///
     /// # Panics
     ///
-    /// Panics if the range's start is greater than its end, or if its end is
-    /// greater than [`len`](Self::len).
+    /// Panics if the range starts after its end or extends beyond the buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use libringbuf::RingBuf;
+    ///
+    /// let mut buf = RingBuf::new();
+    /// buf.extend_from_slice(&[1, 2, 3, 4]);
+    /// {
+    ///     let mut removed = buf.drain(1..3);
+    ///     assert_eq!(removed.next(), Some(2));
+    /// } // Dropping the iterator also discards 3.
+    /// assert_eq!(buf.as_slice(), &[1, 4]);
+    /// ```
     pub fn drain<R>(&mut self, range: R) -> Drain<'_, T>
     where
         R: RangeBounds<usize>,
